@@ -172,3 +172,42 @@ test('remote @require resources are fetched by the Host, cached in the profile a
   assert.equal(rejected.body.ok, false)
   assert.equal(calls, 1, 'private addresses are rejected before any network call')
 })
+
+test('GM storage is persisted per room/rule under profile .dsh-coffice/gm, with validation and room cleanup', async (t) => {
+  const h = mount(t)
+  await h.request('GET', PREFIX + '/state')
+  const empty = await h.request('POST', PREFIX + '/gm/read', { roomId: 'douyin', ruleId: 'gm-test' })
+  assert.equal(empty.status, 200)
+  assert.deepEqual(empty.body.values, {})
+  const set = await h.request('POST', PREFIX + '/gm/write', { roomId: 'douyin', ruleId: 'gm-test', op: 'set', key: 'count', value: { n: 2 } })
+  assert.equal(set.status, 200)
+  assert.equal(set.body.ok, true)
+  assert.deepEqual(set.body.values, { count: { n: 2 } })
+  const file = path.join(h.stateDir, 'gm', 'douyin', 'gm-test.json')
+  assert.ok(fs.existsSync(file))
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { count: { n: 2 } })
+  // A second rule in the same room must have an independent value file.
+  await h.request('POST', PREFIX + '/gm/write', { roomId: 'douyin', ruleId: 'other', op: 'set', key: 'count', value: 99 })
+  const reread = await h.request('POST', PREFIX + '/gm/read', { roomId: 'douyin', ruleId: 'gm-test' })
+  assert.deepEqual(reread.body.values, { count: { n: 2 } })
+  const removed = await h.request('POST', PREFIX + '/gm/write', { roomId: 'douyin', ruleId: 'gm-test', op: 'delete', key: 'count' })
+  assert.deepEqual(removed.body.values, {})
+  assert.equal(fs.existsSync(file), false, 'empty GM store removes its file')
+  for (const bad of [
+    { roomId: '../x', ruleId: 'gm-test', op: 'set', key: 'k', value: 1 },
+    { roomId: 'douyin', ruleId: '../gm-test', op: 'set', key: 'k', value: 1 },
+    { roomId: 'douyin', ruleId: 'gm-test', op: 'clear', key: 'k' },
+    { roomId: 'douyin', ruleId: 'gm-test', op: 'set', key: '', value: 1 },
+    { roomId: 'douyin', ruleId: 'gm-test', op: 'set', key: 'k'.repeat(201), value: 1 },
+    { roomId: 'douyin', ruleId: 'gm-test', op: 'set', key: 'k', value: 'x'.repeat(100001) },
+  ]) {
+    const response = await h.request('POST', PREFIX + '/gm/write', bad)
+    assert.equal(response.status, 400, JSON.stringify(bad).slice(0, 80))
+    assert.equal(response.body.ok, false)
+  }
+  // Removing the room with a normal state save also removes all of its GM files.
+  const state = (await h.request('GET', PREFIX + '/state')).body
+  const removedRoom = await h.request('POST', PREFIX + '/state', { ...state, rooms: [] })
+  assert.equal(removedRoom.status, 200)
+  assert.equal(fs.existsSync(path.join(h.stateDir, 'gm', 'douyin')), false)
+})

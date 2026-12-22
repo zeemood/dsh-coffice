@@ -1,20 +1,22 @@
-// Tampermonkey-style userscript support for dsh-work-backdrop.
-// Pure metadata parsing / URL matching lives here so it can be unit-tested in Node.
+// Tampermonkey-style userscript metadata and compatibility helpers for dsh-coffice.
+// Pure parsing / matching lives here so it can be unit-tested in Node.
 
-export const GM_STORE_KEY = 'dsh-work-backdrop.gm.v1'
+export const GM_STORE_KEY = 'dsh-coffice.gm.v1'
 export const GM_MESSAGE_PREFIX = '__dsh_work_lounge_gm__'
 export const USERSCRIPT_HEADER_MISSING = 'header-missing'
 export const USERSCRIPT_PATTERN_MISSING = 'pattern-missing'
 export const USERSCRIPT_RUN_AT = ['document-start', 'document-body', 'document-end', 'document-idle']
 
+/** Parse a Tampermonkey metadata block. Matching directives are optional here; the rule
+ * editor uses this to map @name/@run-at and the runtime checks @match/@include/@exclude. */
 export function parseUserscript(source) {
   const text = String(source === undefined || source === null ? '' : source).replace(/\r\n?/g, '\n')
   const header = /\/\/\s*==UserScript==\s*([\s\S]*?)\/\/\s*==\/UserScript==/i.exec(text)
-  if (!header) return { ok: false, error: USERSCRIPT_HEADER_MISSING, meta: null }
+  if (!header) return { hasHeader: false, meta: null }
   const meta = {
     name: '', namespace: '', version: '', description: '', author: '',
-    matches: [], includes: [], excludes: [], grants: [],
-    runAt: 'document-end',
+    matches: [], includes: [], excludes: [], grants: [], requires: [], resources: [],
+    connects: [], updateUrl: '', downloadUrl: '', runAt: 'document-idle',
   }
   for (const rawLine of header[1].split('\n')) {
     const line = rawLine.replace(/^\s*\/\/\s?/, '').trim()
@@ -32,20 +34,52 @@ export function parseUserscript(source) {
     else if (key === 'match') meta.matches.push(value)
     else if (key === 'include') meta.includes.push(value)
     else if (key === 'exclude') meta.excludes.push(value)
+    else if (key === 'require') meta.requires.push(value.slice(0, 500))
+    else if (key === 'resource') meta.resources.push(value.slice(0, 500))
+    else if (key === 'connect') meta.connects.push(value)
+    else if (key === 'updateurl') meta.updateUrl = value.slice(0, 500)
+    else if (key === 'downloadurl') meta.downloadUrl = value.slice(0, 500)
     else if (key === 'grant') {
       for (const g of value.split(/[\s,]+/)) if (g) meta.grants.push(g)
     }
-    else if (key === 'run-at') meta.runAt = USERSCRIPT_RUN_AT.includes(value.toLowerCase()) ? value.toLowerCase() : 'document-end'
+    else if (key === 'run-at') meta.runAt = USERSCRIPT_RUN_AT.includes(value.toLowerCase()) ? value.toLowerCase() : 'document-idle'
   }
-  meta.matches = [...new Set(meta.matches)]
-  meta.includes = [...new Set(meta.includes)]
-  meta.excludes = [...new Set(meta.excludes)]
-  meta.grants = [...new Set(meta.grants)]
+  for (const key of ['matches', 'includes', 'excludes', 'grants', 'requires', 'resources', 'connects']) meta[key] = [...new Set(meta[key])]
   if (!meta.name) meta.name = meta.namespace || '未命名脚本'
-  if (meta.matches.length === 0 && meta.includes.length === 0) {
-    return { ok: false, error: USERSCRIPT_PATTERN_MISSING, meta }
+  return { hasHeader: true, meta }
+}
+
+/** Metadata summary for the rule editor; plain JS rules report hasHeader=false. */
+export function inspectRuleScript(source) {
+  const parsed = parseUserscript(source)
+  const meta = parsed.meta
+  return {
+    tampermonkey: parsed.hasHeader,
+    name: meta ? meta.name : '',
+    version: meta ? meta.version : '',
+    description: meta ? meta.description : '',
+    runAt: meta ? meta.runAt : 'document-idle',
+    matches: meta ? [...meta.matches, ...meta.includes] : [],
+    excludes: meta ? meta.excludes : [],
+    grants: meta ? meta.grants : [],
+    hasPatterns: Boolean(meta && (meta.matches.length > 0 || meta.includes.length > 0)),
   }
-  return { ok: true, error: null, meta }
+}
+
+/** A plain rule snippet always applies; a metadata block restricts by @match/@include/@exclude.
+ * If a header exists without @match/@include, it is treated as room-wide rather than silently skipped. */
+export function ruleScriptApplies(source, url) {
+  const info = inspectRuleScript(source)
+  if (!info.tampermonkey || !info.hasPatterns) return true
+  return matchesUserscript(parseUserscript(source).meta, url)
+}
+
+/** Legacy-ish helper retained for callers that require an explicit @match/@include header. */
+export function parseExplicitUserscript(source) {
+  const parsed = parseUserscript(source)
+  if (!parsed.hasHeader) return { ok: false, error: USERSCRIPT_HEADER_MISSING, meta: null }
+  if (parsed.meta.matches.length === 0 && parsed.meta.includes.length === 0) return { ok: false, error: USERSCRIPT_PATTERN_MISSING, meta: parsed.meta }
+  return { ok: true, error: null, meta: parsed.meta }
 }
 
 function globSource(pattern) {
@@ -111,7 +145,7 @@ export function userscriptsForUrl(records, url) {
   if (!Array.isArray(records)) return out
   for (const record of records) {
     if (!record || record.enabled === false) continue
-    const parsed = parseUserscript(record.source)
+    const parsed = parseExplicitUserscript(record.source)
     if (!parsed.ok) continue
     if (matchesUserscript(parsed.meta, url)) out.push({ record, meta: parsed.meta })
   }
@@ -140,7 +174,7 @@ export function userscriptTemplate(url) {
     '// @version      0.1',
     '// @description  在当前伴工室页面中执行的脚本',
     '// @match        ' + match,
-    '// @run-at       document-end',
+    '// @run-at       document-idle',
     '// @grant        GM_getValue',
     '// @grant        GM_setValue',
     '// ==/UserScript==',

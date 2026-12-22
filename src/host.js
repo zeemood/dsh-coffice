@@ -435,6 +435,14 @@ function writeStoredState(body) {
     if (!entry.isDirectory() || seen.has(entry.name)) continue
     if (ROOM_ID_RE.test(entry.name)) fs.rmSync(path.join(stateRoot, 'rooms', entry.name), { recursive: true, force: true })
   }
+  const gmRoot = path.join(stateRoot, 'gm')
+  if (fs.existsSync(gmRoot)) {
+    for (const entry of fs.readdirSync(gmRoot, { withFileTypes: true })) {
+      if (entry.isDirectory() && ROOM_ID_RE.test(entry.name) && !seen.has(entry.name)) {
+        fs.rmSync(path.join(gmRoot, entry.name), { recursive: true, force: true })
+      }
+    }
+  }
   return readStoredState()
 }
 
@@ -588,6 +596,70 @@ function archiveFilename(id) {
 }
 
 // ---------------------------------------------------------------------------
+// Tampermonkey-style GM storage: one JSON file per (room, rule).
+// ---------------------------------------------------------------------------
+
+const GM_RULE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/
+const GM_KEY_MAX = 200
+const GM_VALUE_MAX_CHARS = 100000
+const GM_TOTAL_MAX_CHARS = 300000
+
+function gmFilePath(roomId, ruleId) {
+  if (!ROOM_ID_RE.test(String(roomId || '')) || !GM_RULE_ID_RE.test(String(ruleId || ''))) return null
+  if (!stateRoot) return null
+  const base = path.resolve(stateRoot, 'gm', roomId)
+  const file = path.resolve(base, ruleId + '.json')
+  return file.startsWith(base + path.sep) ? file : null
+}
+
+function readGmValues(roomId, ruleId) {
+  const file = gmFilePath(roomId, ruleId)
+  if (!file) return {}
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out = {}
+    for (const key of Object.keys(raw).slice(0, 200)) out[key] = raw[key]
+    return out
+  } catch (error) { return {} }
+}
+
+function writeGmValues(roomId, ruleId, values) {
+  const file = gmFilePath(roomId, ruleId)
+  if (!file) return null
+  if (Object.keys(values).length === 0) {
+    try { fs.rmSync(file, { force: true }) } catch (error) {}
+    return {}
+  }
+  writeAtomic(file, JSON.stringify(values, null, 2) + '\n')
+  return values
+}
+
+function applyGmOp(body) {
+  const roomId = cleanText(body && body.roomId, 40)
+  const ruleId = cleanText(body && body.ruleId, 80)
+  const file = gmFilePath(roomId, ruleId)
+  if (!file) return { ok: false, code: 'input', error: '伴工室或规则标识无效' }
+  const op = body && body.op === 'delete' ? 'delete' : body && body.op === 'set' ? 'set' : ''
+  if (!op) return { ok: false, code: 'input', error: '存储操作无效' }
+  const values = readGmValues(roomId, ruleId)
+  if (op === 'set') {
+    if (typeof body.key !== 'string' || body.key.length === 0 || body.key.length > GM_KEY_MAX) return { ok: false, code: 'input', error: '存储键无效' }
+    let encoded
+    try { encoded = JSON.stringify(body.value === undefined ? null : body.value) } catch (error) { return { ok: false, code: 'input', error: '存储值必须是 JSON 数据' } }
+    if (typeof encoded !== 'string' || encoded.length > GM_VALUE_MAX_CHARS) return { ok: false, code: 'input', error: '单个存储值超过 100KB 上限' }
+    values[body.key] = JSON.parse(encoded)
+    let total = 0
+    try { total = JSON.stringify(values).length } catch (error) { return { ok: false, code: 'input', error: '存储值无法序列化' } }
+    if (Object.keys(values).length > 200 || total > GM_TOTAL_MAX_CHARS) return { ok: false, code: 'input', error: '该规则的 GM 存储总量超过 300KB 上限' }
+  } else {
+    if (typeof body.key !== 'string' || body.key.length === 0 || body.key.length > GM_KEY_MAX) return { ok: false, code: 'input', error: '存储键无效' }
+    delete values[body.key]
+  }
+  try { return { ok: true, values: writeGmValues(roomId, ruleId, values) || {} } } catch (error) { return { ok: false, code: 'store', error: String(error && error.message || error) } }
+}
+
+// ---------------------------------------------------------------------------
 // HTTP handler
 // ---------------------------------------------------------------------------
 
@@ -605,7 +677,7 @@ async function handle(req, res) {
   if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return }
   if (!sameOrigin(req)) { sendJson(res, 403, { ok: false, code: 'origin', error: '请求格式不受支持' }); return }
   let body
-  try { body = await readBody(req, pathname === PREFIX + '/state' || pathname === PREFIX + '/room/import' ? 4 * 1024 * 1024 : 16 * 1024) } catch (error) { sendJson(res, 400, { ok: false, code: 'body', error: '请求体无效' }); return }
+  try { body = await readBody(req, pathname === PREFIX + '/state' || pathname === PREFIX + '/room/import' ? 4 * 1024 * 1024 : pathname === PREFIX + '/gm/write' ? 350 * 1024 : 16 * 1024) } catch (error) { sendJson(res, 400, { ok: false, code: 'body', error: '请求体无效' }); return }
   if (pathname === PREFIX + '/state') {
     try { sendJson(res, 200, { ok: true, ...writeStoredState(body) }) } catch (error) { sendJson(res, 400, { ok: false, code: 'state', error: String(error && error.message || error) }) }
     return
@@ -631,6 +703,18 @@ async function handle(req, res) {
   }
   if (pathname === PREFIX + '/resource/fetch') {
     const result = await fetchRemoteResource(body && body.url)
+    sendJson(res, result.ok ? 200 : 400, result)
+    return
+  }
+  if (pathname === PREFIX + '/gm/read') {
+    const roomId = cleanText(body && body.roomId, 40)
+    const ruleId = cleanText(body && body.ruleId, 80)
+    if (!gmFilePath(roomId, ruleId)) { sendJson(res, 400, { ok: false, code: 'input', error: '伴工室或规则标识无效' }); return }
+    sendJson(res, 200, { ok: true, values: readGmValues(roomId, ruleId) })
+    return
+  }
+  if (pathname === PREFIX + '/gm/write') {
+    const result = applyGmOp(body)
     sendJson(res, result.ok ? 200 : 400, result)
     return
   }

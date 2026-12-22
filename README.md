@@ -29,6 +29,8 @@ DSH 桌面端的一心多用插件（原名 `dsh-work-backdrop`）：Agent 干�
 ```text
 C:\Users\<你>\.dsh\profiles\desktop\.dsh-coffice\
 ├─ settings.json                  总则：enabled、source（当前伴工室）、autoSwitch、dnd、sessionOpacity、自定义快捷键…
+├─ gm\<room>\<rule>.json          该伴工室某条网页规则的 GM_getValue/GM_setValue 持久化数据
+├─ .cache\remote-resources\        远程 @require/@resource 的缓存（sha256.js + 来源信息 .json）
 └─ rooms\
    └─ douyin\
       ├─ room.json                一个伴工室：id、label、url、desc、ruleGroups、rules（五类规则）
@@ -78,6 +80,17 @@ return coffice.play()
 
 执行前 `resolveRuleResources` 会按出现顺序把本地与远程依赖内联进同一作用域；缺失或下载失败的资源会直接报错并跳过该规则，不会静默执行残缺脚本。现有抖音规则就是用 `resources/douyin-actions.js` 实现播放、暂停、自动连播、续播的，可在界面里直接改。
 
+### 篡改猴（Tampermonkey）兼容
+
+规则编辑框接受 `.user.js` 文件导入，也可直接粘贴带 `// ==UserScript==` 头的脚本。规则卡片会显示「篡改猴脚本」，并解析/展示：
+
+- `@name`、`@version`、`@description`、`@run-at`、`@grant`、`@match` / `@include` / `@exclude`、`@require`、`@resource`。
+- 带 `@match` / `@include` 的规则只会在地址匹配（且未被 `@exclude` 排除）的页面执行；没有匹配头的规则仍对当前伴工室页面生效。
+- 带 `@run-at document-start|document-body|document-end` 的脚本会尽量提前到 webview 的 `dom-ready` 阶段注入；`document-idle` 与普通脚本在 `did-finish-load` 执行。受 DSH 桌面桥限制，无法真正抢在 `dom-ready` 之前运行，依赖“页面解析前必须执行”的脚本可能不适用。
+- `@require` / `@resource` 支持相对路径（放进当前伴工室的 `resources/`）和公开 `http(s)` URL。远程资源统一由 Host 下载并缓存，不依赖目标站 CORS；远程 `@resource` 可用 `GM_getResourceText(name)` / `GM_getResourceURL(name)` 读取。
+- 提供常用 `GM_*` 兼容：`GM_info`、`GM_getValue` / `GM_setValue` / `GM_deleteValue` / `GM_listValues`、`GM_getResourceText` / `GM_getResourceURL`、`GM_addStyle`、`GM_log`、`GM_openInTab`、`GM_setClipboard`、`GM_notification`、`GM_registerMenuCommand`、`GM_download`、`GM_xmlhttpRequest`，以及 `GM.getValue` 等 Promise 版本。**GM 存储按（伴工室, 规则）隔离，写入 profile 的 `.dsh-coffice/gm/<room>/<rule>.json`，不使用 localStorage，也不跨机器同步。** 单个值 ≤100KB、每个文件 ≤300KB/200 键；超出会被拒绝并记一条 console warning。
+- `GM_xmlhttpRequest` 在 guest 内以页面同源身份调用 `fetch`，同样受浏览器的 CORS / 登录态限制；它不是 Tampermonkey 的原生网络栈，不能绕过 CORS。`GM_addStyle` 等只在存在 DOM 的阶段可用。
+
 抖音伴工室只是普通种子数据：`seed/rooms/douyin/room.json` 里的「干活时 / 结束后 / 回到会话后 / 基本规则 / 总开关时」全部是黄色可编辑的网页脚本或命令，没有隐藏的内置规则分支。默认规则包括：开工自动开演、收工自动暂停、回会话后继续看、自动连播 / 自动静音。
 
 ## 导入与导出
@@ -98,6 +111,8 @@ return coffice.play()
 | `/dsh-coffice/room/import` | POST JSON | 解析 ZIP（base64），返回校验后的伴工室（不落盘） |
 | `/dsh-coffice/room/export` | POST JSON | 把指定伴工室打成 ZIP（base64） |
 | `/dsh-coffice/resource/fetch` | POST JSON | 下载并缓存远程 `@require` 资源（只接受公开 http/https 地址） |
+| `/dsh-coffice/gm/read` | POST JSON | 读取某条规则自己的 GM 持久化值（按 roomId + ruleId 隔离） |
+| `/dsh-coffice/gm/write` | POST JSON | 对某条规则的 GM 数据做 set / delete，并校验大小与路径 |
 | `/dsh-coffice/command` | POST JSON | 启动命令：校验 id、≤2000 字符、无换行/NUL、可选 service |
 | `/dsh-coffice/stop` / `/stop-all` | POST JSON | 终止本插件启动的指定/全部任务 |
 
@@ -109,15 +124,15 @@ DSH web server 已做应用鉴权；所有 POST 还要求 `Content-Type: applica
 src/logic.js        纯状态机、归一化、文件格式、规则/资源/@require 解析（无 DOM）
 src/script(s).js    注入网页的脚本：play/pause、快捷键、rule 包装器（coffice API）
 src/rooms.js        外部插件注册伴工室 API（兼容用）、房间数据归一化
-src/userscripts.js  旧版全局用户脚本解析（兼容保留，不再执行）
+src/userscripts.js  Tampermonkey 元数据解析、@match/@include/@exclude 匹配、旧版全局用户脚本兼容函数
 src/styles.js       面板、规则卡片、浮层样式
 src/client.js       DSH 客户端：侧栏面板、编辑弹窗、webview 宿、规则执行与持久化
 src/host.js         文件存储、ZIP 导入导出、命令进程、同源接口（构建时整体复制为 lib/index.js）
 src/i18n.js         中英文文案
 seed/               首次运行复制进 profile .dsh-coffice 的抖音伴工室种子，不是内置代码
-build.mjs           生成 lib/client.js（206 KiB）和 lib/index.js
-test/logic.test.mjs 13 项逻辑/数据/状态机测试
-test/host.test.mjs  5 项 Host 文件存储/导入导出/命令/远程资源缓存测试（真实起停子进程）
+build.mjs           生成 lib/client.js（约 225 KiB）和 lib/index.js
+test/logic.test.mjs 15 项逻辑/数据/状态机测试（含 Tampermonkey 元数据与 GM 运行时）
+test/host.test.mjs  6 项 Host 文件存储/导入导出/命令/远程资源缓存/GM 存储测试（真实起停子进程）
 ```
 
 ```powershell
@@ -125,7 +140,7 @@ npm test          # 构建 + 两个测试文件，全绿
 npm run check     # 构建并语法检查 lib 产物
 ```
 
-当前测试：**logic 13/13 + host 5/5 通过**。
+当前测试：**logic 15/15 + host 6/6 通过**。
 
 ## 排错要点
 
@@ -139,6 +154,7 @@ npm run check     # 构建并语法检查 lib 产物
 
 - 仅支持 DSH 桌面端；Web 端不能渲染 webview/浮层。
 - 抖音播放检测基于页面 video/audio 元素与站点 DOM，站点改版可能影响自动播放/连播。
+- 篡改猴兼容是常用子集，不是完整替代品：不执行 Tampermonkey 的 `document-start` 级别注入（最早为 `dom-ready`）；`GM_xmlhttpRequest` 走 guest `fetch`，受 CORS 限制；没有 `GM_webRequest`、自动更新检查、脚本管理器 UI/后台脚本等高级能力。带 `@match` 的规则在非匹配页面会被跳过。
 - 未实现浏览器标签页拖入、画中画、多账号自动切换、AdGuard 集成（纯插件无法访问桌面桥的 Electron session/webRequest，无法挂系统级或扩展级过滤；必要时只能在规则脚本里做页面 CSS 隐藏）。
 - 本机命令以你的 Windows 权限运行，**只添加你信任的来源的规则/命令**；远程 `@require` 只能下载公开 http/https 链接，加载的远程代码同样运行在伴工室 webview 的权限内。
 

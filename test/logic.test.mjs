@@ -9,7 +9,8 @@ import {
   resolveRuleResources, workspaceToStored, workspaceFromStored, exportRoomPack, parseRoomPack,
   RULE_GROUPS, DEFAULT_RULE_GROUPS, ruleGroupEnabled,
 } from '../src/logic.js'
-import { buildRuleScript, buildShortcutScript, SHORTCUT_TOKEN } from '../src/scripts.js'
+import { buildRuleScript, buildShortcutScript, SHORTCUT_TOKEN, GM_MESSAGE_TOKEN } from '../src/scripts.js'
+import { parseUserscript, inspectRuleScript, ruleScriptApplies } from '../src/userscripts.js'
 
 function makeScheduler() {
   let next = 0
@@ -245,6 +246,101 @@ test('shipped Douyin example is ordinary seed data and its rules are editable sc
   assert.equal(resolved.ok, true)
   assert.ok(resolved.code.includes('function startDouyinPlayback'))
   for (const group of RULE_GROUPS) assert.ok(Array.isArray(rules[group]), group)
+})
+
+test('Tampermonkey metadata is parsed, inspected and matched against the current page', () => {
+  const source = [
+    '// ==UserScript==',
+    '// @name        暖场助手',
+    '// @version     1.4.0',
+    '// @description 控制播放节奏',
+    '// @match       https://www.douyin.com/*',
+    '// @exclude     https://www.douyin.com/user/*',
+    '// @run-at      document-start',
+    '// @grant       GM_getValue',
+    '// @grant       GM_setValue',
+    '// @resource    theme ./resources/theme.css',
+    '// @resource    lib https://cdn.test/lib.js',
+    '// @require     https://cdn.test/helper.js',
+    '// ==/UserScript==',
+    'coffice.play()',
+  ].join('\n')
+  const parsed = parseUserscript(source)
+  assert.equal(parsed.hasHeader, true)
+  assert.equal(parsed.meta.name, '暖场助手')
+  assert.equal(parsed.meta.version, '1.4.0')
+  assert.equal(parsed.meta.runAt, 'document-start')
+  assert.deepEqual(parsed.meta.grants, ['GM_getValue', 'GM_setValue'])
+  assert.equal(parsed.meta.resources.length, 2)
+  assert.equal(parsed.meta.requires[0], 'https://cdn.test/helper.js')
+  const info = inspectRuleScript(source)
+  assert.equal(info.tampermonkey, true)
+  assert.equal(info.runAt, 'document-start')
+  assert.equal(info.name, '暖场助手')
+  assert.ok(info.matches.includes('https://www.douyin.com/*'))
+  assert.equal(inspectRuleScript('coffice.pause()').tampermonkey, false)
+  assert.equal(ruleScriptApplies(source, 'https://www.douyin.com/?recommend=1'), true)
+  assert.equal(ruleScriptApplies(source, 'https://www.douyin.com/user/me'), false, '@exclude removes the page')
+  assert.equal(ruleScriptApplies(source, 'https://example.com/'), false, '@match limits the page')
+  assert.equal(ruleScriptApplies('coffice.pause()', 'https://example.com/'), true, 'plain scripts are site-agnostic')
+  assert.equal(ruleScriptApplies('// ==UserScript==\n// @name X\n// ==/UserScript==\n1', 'https://example.com/'), true, 'no patterns means all pages')
+  assert.equal(parseUserscript('// ==UserScript==\n// @name X\n// @require https://x.test/a.js\n// ==/UserScript==\n').meta.runAt, 'document-idle')
+})
+
+test('GM_* shims read initial values, persist mutations as console payloads and expose resources', async () => {
+  const source = [
+    '// ==UserScript==',
+    '// @name        GM 测试脚本',
+    '// @version     2.0',
+    '// @run-at      document-idle',
+    '// @grant       GM_getValue',
+    '// @grant       GM_setValue',
+    '// @grant       GM_deleteValue',
+    '// @grant       GM_listValues',
+    '// @grant       GM_getResourceText',
+    '// @grant       GM_getResourceURL',
+    '// @resource    theme ./resources/theme.css',
+    '// @resource    lib https://cdn.test/lib.js',
+    '// ==/UserScript==',
+    "const next = GM_getValue('count', 0) + 1;",
+    "GM_setValue('count', next);",
+    "GM_deleteValue('obsolete');",
+    'await GM.setValue("modern", { ok: true });',
+    "globalThis.__cofficeGmTest = {",
+    '  count: GM_getValue("count", 0), obsolete: GM_getValue("obsolete", "missing"), fallback: GM_getValue("none", "d"),',
+    '  keys: GM_listValues().sort(), theme: GM_getResourceText("theme"), lib: GM_getResourceText("lib"),',
+    '  dataUrl: GM_getResourceURL("theme").startsWith("data:text/plain;charset=utf-8,"),',
+    '  modernValue: await GM.getValue("modern", null), name: GM_info.script.name, runAt: GM_info.script.runAt,',
+    '};',
+    'return coffice.play({ muted: true });',
+  ].join('\n')
+  const meta = parseUserscript(source).meta
+  const code = buildRuleScript(source, { group: 'basic' }, {
+    roomId: 'douyin', ruleId: 'gm-test', meta, gmValues: { count: 1, obsolete: 'x' },
+    gmResources: { theme: { content: 'body{color:red}' }, lib: { content: 'window.lib = 1' } },
+  })
+  const logs = []
+  const originalLog = console.log
+  console.log = (...parts) => { logs.push(parts.join(' ')) }
+  try { await new Function('return (' + code + ')')() } finally { console.log = originalLog }
+  const result = globalThis.__cofficeGmTest
+  delete globalThis.__cofficeGmTest
+  assert.equal(result.count, 2)
+  assert.equal(result.obsolete, 'missing')
+  assert.equal(result.fallback, 'd')
+  assert.deepEqual(result.keys, ['count', 'modern'])
+  assert.equal(result.theme, 'body{color:red}')
+  assert.equal(result.lib, 'window.lib = 1')
+  assert.equal(result.dataUrl, true)
+  assert.deepEqual(result.modernValue, { ok: true })
+  assert.equal(result.name, 'GM 测试脚本')
+  assert.equal(result.runAt, 'document-idle')
+  const messages = logs.filter((line) => line.startsWith(GM_MESSAGE_TOKEN)).map((line) => JSON.parse(line.slice(GM_MESSAGE_TOKEN.length)))
+  assert.ok(messages.some((m) => m.op === 'set' && m.key === 'count' && m.value === 2 && m.roomId === 'douyin' && m.ruleId === 'gm-test'))
+  assert.ok(messages.some((m) => m.op === 'delete' && m.key === 'obsolete'))
+  assert.ok(messages.some((m) => m.op === 'set' && m.key === 'modern' && m.value && m.value.ok === true))
+  const blocked = JSON.parse(await new Function('return (' + buildRuleScript('return coffice.play()', {}, { roomId: 'x', ruleId: 'y' }) + ')')())
+  assert.equal(blocked.ok, true)
 })
 
 test('login slot still produces a separate workspace key', () => {

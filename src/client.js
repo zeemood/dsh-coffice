@@ -304,6 +304,8 @@ function setupRuntime(ctx) {
   let wasEnabled = engine.getSnapshot().enabled
   const startedCommandIds = new Set()
   const pendingRuleGroups = new Set()
+  const gmValuesByKey = new Map()
+  const gmLoadedKeys = new Set()
   let workspaceLoaded = false
   let workspaceLoading = false
   let workspaceError = ''
@@ -813,7 +815,43 @@ function setupRuntime(ctx) {
       const serviceCheck = document.createElement('input')
       serviceCheck.type = 'checkbox'; serviceCheck.className = 'dwb-check'; serviceCheck.setAttribute('role', 'switch')
       serviceCheck.checked = existing ? existing.service === true : true
-      const scriptWrap = field('网页脚本', scriptArea, '可使用 coffice.play / pause / setAutoContinue / context 等 API；用 // @require ./resources/xxx.js 引入房间资源，或用 // @require https://… 引入远程链接（Host 下载并缓存，规则执行时内联）。')
+      const scriptWrap = field('网页脚本', scriptArea, '支持篡改猴元数据（@name / @match / @include / @exclude / @run-at / @resource / @grant）。可用 coffice.play / pause / setAutoContinue / context 控制伴工室，也可用 GM_getValue、GM_setValue、GM_addStyle 等常用 GM_* API；用 // @require ./resources/xxx.js 引入房间资源，或用 // @require https://… 引入远程链接（Host 下载并缓存，规则执行时内联）。')
+      const tmInfo = dom('div', { className: 'dwb-sub', 'aria-live': 'polite' })
+      let nameTouched = Boolean(existing && existing.name)
+      nameInput.addEventListener('input', () => { nameTouched = true })
+      function refreshMeta(autoName) {
+        const info = inspectRuleScript(scriptArea.value)
+        if (!info.tampermonkey) {
+          tmInfo.textContent = '普通伴工脚本：在当前伴工室的页面加载后执行。'
+          return
+        }
+        const bits = []
+        if (info.name) bits.push('@name ' + info.name)
+        if (info.version) bits.push('v' + info.version)
+        if (info.description) bits.push(info.description.slice(0, 60))
+        bits.push('@run-at ' + info.runAt)
+        bits.push(info.matches.length ? '匹配 ' + info.matches.slice(0, 2).join(' / ') + (info.matches.length > 2 ? ' 等 ' + info.matches.length + ' 条' : '') : '未写 @match/@include，房间内所有页面生效')
+        if (info.grants.length) bits.push('@grant ' + info.grants.slice(0, 5).join(' '))
+        tmInfo.textContent = '篡改猴脚本元数据：' + bits.join(' · ')
+        if (autoName && info.name && !nameTouched && !nameInput.value.trim()) nameInput.value = info.name
+      }
+      scriptArea.addEventListener('input', () => refreshMeta(true))
+      const tmFile = document.createElement('input')
+      tmFile.type = 'file'; tmFile.accept = '.js,.user.js,text/javascript,application/javascript'; tmFile.style.display = 'none'
+      tmFile.addEventListener('change', () => {
+        const file = tmFile.files && tmFile.files[0]
+        if (!file) return
+        Promise.resolve(file.text()).then((text) => {
+          scriptArea.value = text
+          typeSelect.value = 'script'
+          refreshType()
+          nameTouched = false
+          refreshMeta(true)
+          msg.dataset.kind = 'ok'; msg.textContent = '已读取脚本文件 ' + file.name + '；规则名称和元数据已自动识别。'
+        }).catch((error) => { msg.dataset.kind = 'error'; msg.textContent = '读取脚本失败：' + String(error && error.message || error) }).finally(() => { try { tmFile.value = '' } catch (error) {} })
+      })
+      scriptWrap.appendChild(tmInfo)
+      scriptWrap.appendChild(dom('div', { className: 'dwb-btnRow' }, dom('label', { className: 'dwb-btn dwb-btnSmall', text: '导入 .user.js 文件…' }, tmFile)))
       const commandWrap = dom('div', null,
         field('本机命令', cmdInput, '命令在本机执行，权限与 DSH 相同。只运行你信任的命令，并用引号包住带空格的路径。每次执行前都会列出完整命令并要求确认。'),
         dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', text: '作为服务运行：关闭总开关时终止我启动的进程' })), dom('label', { className: 'dwb-switch' }, serviceCheck, dom('span', { className: 'dwb-slider' }))),
@@ -831,7 +869,7 @@ function setupRuntime(ctx) {
       cancel.addEventListener('click', closeTool)
       save.addEventListener('click', () => {
         const type = typeSelect.value === 'command' ? 'command' : 'script'
-        const name = nameInput.value.trim()
+        const name = nameInput.value.trim() || (type === 'script' ? inspectRuleScript(scriptArea.value).name : '')
         if (!name) { msg.dataset.kind = 'error'; msg.textContent = '请填写规则名称'; return }
         if (type === 'script' && !scriptArea.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = '请填写要执行的脚本'; return }
         if (type === 'command' && !cmdInput.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = '请填写要运行的命令'; return }
@@ -847,6 +885,7 @@ function setupRuntime(ctx) {
         closeTool()
       })
       body.append(field('规则名称', nameInput), field('规则类型', typeSelect), scriptWrap, commandWrap, msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
+      refreshMeta(false)
       try { nameInput.focus() } catch (error) {}
     }
 
@@ -1046,8 +1085,11 @@ function setupRuntime(ctx) {
             const prefs = engine.getSnapshot().prefs
             updateCustomRules(roomId, group, customGroupList(prefs, roomId, group).filter((item) => item.id !== rule.id))
           })
-          const kind = rule.type === 'command' ? (rule.service ? '命令 · 服务' : '命令 · 一次性') : '网页脚本'
-          const preview = rule.type === 'command' ? rule.command : (rule.source.split('\n').find((line) => line.trim().length > 0) || '').trim()
+          const scriptInfo = rule.type === 'script' ? inspectRuleScript(rule.source) : null
+          const kind = rule.type === 'command' ? (rule.service ? '命令 · 服务' : '命令 · 一次性') : (scriptInfo.tampermonkey ? '篡改猴脚本' : '网页脚本')
+          const preview = rule.type === 'command' ? rule.command : (scriptInfo.tampermonkey
+            ? '// ' + (scriptInfo.name || 'UserScript') + (scriptInfo.version ? ' v' + scriptInfo.version : '') + ' · @run-at ' + scriptInfo.runAt + (scriptInfo.hasPatterns ? '' : ' · 房间内全站')
+            : (rule.source.split('\n').find((line) => line.trim().length > 0) || '').trim())
           section.appendChild(dom('div', { className: 'dwb-ruleCard' },
             dom('div', { className: 'dwb-ruleCardHead' },
               dom('label', { className: 'dwb-usSwitch' }, enabled, dom('span', { className: 'dwb-slider' })),
@@ -1348,6 +1390,9 @@ function setupRuntime(ctx) {
         playbackTimer = setInterval(() => { syncPlayback(false) }, PAUSE_TICK_MS)
       }
       installGuestShortcut(thisHost)
+      let earlyUrl = ''
+      try { earlyUrl = String(thisHost.webview.getURL() || '') } catch (error) {}
+      if (/^https?:/i.test(earlyUrl)) runScriptRules(engine.getSnapshot(), 'basic', 'early')
       syncPlayback(true)
     })
 
@@ -1365,7 +1410,7 @@ function setupRuntime(ctx) {
       let loadedUrl = ''
       try { loadedUrl = String(thisHost.webview.getURL() || '') } catch (error) {}
       if (/^https?:/i.test(loadedUrl)) {
-        runScriptRules(live, 'basic')
+        runScriptRules(live, 'basic', 'idle')
         if (pendingRuleGroups.has('switchOn')) {
           pendingRuleGroups.delete('switchOn')
           runScriptRules(live, 'switchOn')
@@ -1429,6 +1474,7 @@ function setupRuntime(ctx) {
       const text = event && typeof event.message === 'string'
         ? event.message
         : (typeof message === 'string' ? message : '')
+      if (text.startsWith(GM_MESSAGE_TOKEN)) { handleGmConsole(text); return }
       if (text !== SHORTCUT_TOKEN) return
       if (supported) handleToggle()
     })
@@ -1698,15 +1744,94 @@ function setupRuntime(ctx) {
     }
   }
 
+  function gmStorageKey(roomId, ruleId) { return String(roomId) + ':' + String(ruleId) }
+
+  async function loadGmValues(roomId, ruleId) {
+    const key = gmStorageKey(roomId, ruleId)
+    if (gmLoadedKeys.has(key)) return Object.assign({}, gmValuesByKey.get(key) || {})
+    let response = null
+    try { response = await hostRequest('/gm/read', { roomId, ruleId }) } catch (error) { response = null }
+    if (!response || response.ok !== true || !response.values || typeof response.values !== 'object' || Array.isArray(response.values)) {
+      return Object.assign({}, gmValuesByKey.get(key) || {})
+    }
+    const values = Object.assign({}, response.values)
+    gmValuesByKey.set(key, values)
+    gmLoadedKeys.add(key)
+    return values
+  }
+
+  function updateCachedGm(payload) {
+    if (!payload || typeof payload !== 'object') return null
+    if (typeof payload.roomId !== 'string' || typeof payload.ruleId !== 'string' || typeof payload.key !== 'string') return null
+    const key = gmStorageKey(payload.roomId, payload.ruleId)
+    const values = Object.assign({}, gmValuesByKey.get(key) || {})
+    if (payload.op === 'set') values[payload.key] = payload.value
+    else if (payload.op === 'delete') delete values[payload.key]
+    else return null
+    gmValuesByKey.set(key, values)
+    gmLoadedKeys.add(key)
+    return { roomId: payload.roomId, ruleId: payload.ruleId, op: payload.op, key: payload.key, ...(payload.op === 'set' ? { value: payload.value } : {}) }
+  }
+
+  function handleGmConsole(text) {
+    let payload = null
+    try { payload = JSON.parse(text.slice(GM_MESSAGE_TOKEN.length)) } catch (error) { return }
+    const snapshot = engine.getSnapshot()
+    const prefs = snapshot.prefs
+    if (!snapshot.enabled || !payload || payload.roomId !== prefs.source) return
+    const ownRule = RULE_GROUPS.some((group) => customGroupList(prefs, prefs.source, group).some((rule) => rule.id === payload.ruleId && rule.type === 'script' && rule.enabled !== false))
+    if (!ownRule) return
+    const normalized = updateCachedGm(payload)
+    if (!normalized) return
+    Promise.resolve(hostRequest('/gm/write', normalized)).then((response) => {
+      if (!response || response.ok !== true) { try { console.warn('[dsh-coffice] GM 存储写入失败：' + String(response && response.error || 'Host 不可用')) } catch (error) {} }
+    }).catch(() => {})
+  }
+
+  /** Map @resource entries to the GM_getResourceText / GM_getResourceURL resource map. */
+  function buildGmResources(rule, room, remoteResources) {
+    const out = {}
+    const parsed = parseUserscript(rule.source)
+    if (!parsed.hasHeader || !parsed.meta) return out
+    for (const raw of parsed.meta.resources || []) {
+      const match = /^(\S+)\s+(.+)$/.exec(raw)
+      if (!match) continue
+      const name = match[1].slice(0, 80)
+      const ref = match[2].trim()
+      if (/^https?:\/\//i.test(ref)) {
+        if (typeof remoteResources[ref] === 'string') out[name] = { content: remoteResources[ref] }
+      } else {
+        const cleaned = ref.replace(/^\.\//, '').replace(/^\/+/, '')
+        const available = room && room.resources && typeof room.resources === 'object' ? room.resources : {}
+        const key = Object.prototype.hasOwnProperty.call(available, cleaned) ? cleaned
+          : Object.prototype.hasOwnProperty.call(available, 'resources/' + cleaned) ? 'resources/' + cleaned : ''
+        if (key) out[name] = { content: available[key] }
+      }
+    }
+    return out
+  }
+
   async function runRuleScript(rule, snapshot, group) {
     const thisHost = host
     if (!supported || !thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
     const roomId = snapshot.prefs.source
     const room = (snapshot.prefs.userRooms || []).find((item) => item.id === roomId)
+    let pageUrl = ''
+    try { pageUrl = String(thisHost.webview.getURL() || '') } catch (error) {}
+    if (!/^https?:/i.test(pageUrl)) pageUrl = String(snapshot.url || '')
+    const parsedScript = parseUserscript(rule.source)
+    const tmMeta = parsedScript.hasHeader ? parsedScript.meta : null
+    if (tmMeta && (tmMeta.matches.length > 0 || tmMeta.includes.length > 0) && !matchesUserscript(tmMeta, pageUrl)) return
     // Remote @require URLs are downloaded by the Host (not the sandboxed guest), cached under
     // the profile and then inlined exactly like local resources. The guest needs no CORS access.
     const remoteResources = {}
-    const remoteRefs = parseRuleRequires(rule.source).filter((ref) => /^https?:\/\//i.test(ref))
+    const remoteRefs = new Set(parseRuleRequires(rule.source).filter((ref) => /^https?:\/\//i.test(ref)))
+    if (tmMeta) {
+      for (const raw of tmMeta.resources || []) {
+        const resourceMatch = /^\S+\s+(.+)$/.exec(raw)
+        if (resourceMatch && /^https?:\/\//i.test(resourceMatch[1].trim())) remoteRefs.add(resourceMatch[1].trim())
+      }
+    }
     for (const url of remoteRefs) {
       const response = await hostRequest('/resource/fetch', { url })
       if (response && response.ok === true && typeof response.content === 'string') {
@@ -1722,8 +1847,11 @@ function setupRuntime(ctx) {
       try { console.warn('[dsh-coffice] 规则「' + rule.name + '」的资源无法解析：' + resolved.error) } catch (error) {}
       return
     }
+    const gmValues = await loadGmValues(roomId, rule.id)
+    if (disposed || host !== thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
+    if (engine.getSnapshot().prefs !== snapshot.prefs || !snapshot.prefs.enabled) return
     const context = { room: room ? { id: room.id, label: room.label, url: room.url } : { id: roomId }, group, phase: snapshot.phase, position: snapshot.position, url: snapshot.url || '', title: room ? room.label : '' }
-    const code = buildRuleScript(resolved.code, context)
+    const code = buildRuleScript(resolved.code, context, { roomId, ruleId: rule.id, meta: tmMeta, gmValues, gmResources: buildGmResources(rule, room, remoteResources) })
     try {
       const pending = thisHost.webview.executeJavaScript(code, true)
       Promise.resolve(pending).then((raw) => {
@@ -1763,11 +1891,18 @@ function setupRuntime(ctx) {
     }
   }
 
-  function runScriptRules(snapshot, group) {
+  function scriptTiming(rule) {
+    const info = inspectRuleScript(rule.source)
+    return info.tampermonkey && info.runAt !== 'document-idle' ? 'early' : 'idle'
+  }
+
+  function runScriptRules(snapshot, group, timing) {
     if (!snapshot.enabled || !ruleGroupEnabled(snapshot.prefs, group)) return
     const roomId = snapshot.prefs.source
     for (const rule of customGroupList(snapshot.prefs, roomId, group)) {
-      if (rule.enabled !== false && rule.type === 'script') runRuleScript(rule, snapshot, group)
+      if (rule.enabled === false || rule.type !== 'script') continue
+      if (timing && scriptTiming(rule) !== timing) continue
+      runRuleScript(rule, snapshot, group)
     }
   }
 

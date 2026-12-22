@@ -63,6 +63,8 @@ writeFileSync(join(root, 'lib', 'client.js'), bundle, 'utf8')
 
 const host = read('host.js')
 writeFileSync(join(root, 'lib', 'index.js'), host, 'utf8')
+// The host half imports its one small localization helper as a relative ESM module.
+writeFileSync(join(root, 'lib', 'host-i18n.js'), read('host-i18n.js'), 'utf8')
 
 const sizeKb = (Buffer.byteLength(bundle) / 1024).toFixed(1)
 console.log(`built lib/client.js (${sizeKb} KiB) and lib/index.js`)

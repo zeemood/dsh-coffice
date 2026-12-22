@@ -1,14 +1,14 @@
 {
   "name": "dsh-coffice",
   "version": "0.3.0",
-  "description": "上班来一趟我的伴工室——DSH 一心多用插件：Agent 干活时把伴工室网页作为窗口背景播放。每个伴工室是 profile 下 .dsh-coffice 里的独立配置文件/目录，提供干活时、结束后、回到会话后、基本规则、总开关时运行五类可编辑的伴工规则，支持 @require 资源与本机命令；完成或需要你处理时自动退回半透明会话层并暂停。仅 DSH 桌面端。",
+  "description": "Coffice — a companion workspace for DeepSeek Harness Desktop. Show a webpage behind the conversation while the agent works, with editable rules, userscripts and local resources.",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
   "scripts": {
     "build": "node build.mjs",
-    "check": "node build.mjs && node --check lib/client.js && node --check lib/index.js",
-    "test": "node build.mjs && node test/logic.test.mjs && node test/host.test.mjs"
+    "check": "node build.mjs && node --check lib/client.js && node --check lib/index.js && node --check lib/host-i18n.js",
+    "test": "node build.mjs && node test/i18n.test.mjs && node test/logic.test.mjs && node test/host.test.mjs"
   },
   "exports": {
     ".": "./lib/index.js",
@@ -22,17 +22,17 @@
     "seed",
     "icon.svg",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "README.en.md"
   ],
   "keywords": [
     "deepseek-harness",
     "dsh",
     "dsh-plugin",
-    "douyin",
     "webview",
-    "pomodoro",
     "coffice",
-    "tampermonkey"
+    "tampermonkey",
+    "userscript"
   ],
   "dsh": {
     "manifestVersion": 1,

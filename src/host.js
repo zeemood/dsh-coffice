@@ -11,6 +11,7 @@ import os from 'node:os'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { localizeHostPayload } from './host-i18n.js'
 
 const PREFIX = '/dsh-coffice'
 const ID_RE = /^[a-zA-Z0-9_.:-]{1,160}$/
@@ -30,7 +31,7 @@ let seedDir = ''
 let resourceFetcher = null
 
 function sendJson(res, status, body) {
-  const text = JSON.stringify(body)
+  const text = JSON.stringify(localizeHostPayload(body, res.__dshCofficeLocale))
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   res.end(text)
 }
@@ -669,6 +670,7 @@ function applyGmOp(body) {
 // ---------------------------------------------------------------------------
 
 async function handle(req, res) {
+  res.__dshCofficeLocale = /^en\b/i.test(String(req.headers['accept-language'] || '').trim()) ? 'en' : 'zh'
   const url = new URL(req.url || '/', 'http://localhost')
   const pathname = url.pathname
   if (pathname === PREFIX + '/status' && req.method === 'GET') {

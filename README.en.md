@@ -1,0 +1,176 @@
+<div align="right"><a href="./README.md">简体中文</a></div>
+
+<img src="./icon.svg" alt="Coffice icon" width="72" align="right" />
+
+# Coffice
+
+> Coffice is the English name of 伴工室.
+
+Coffice is a companion for DeepSeek Harness Desktop. While the agent in your current chat is working, Coffice opens an interactive webpage behind the conversation. When a round finishes or needs your input, it pauses the page and gives the session layer back to you. You decide when the page appears, plays, pauses, or mutes through your own rules.
+
+The plugin ships with an editable Douyin example you can try right away, and can import Coffice packages other people have made for different sites.
+
+## Features
+
+- **Automatic switching**: Coffice appears while work is running, then pauses and returns to the session when work ends. You can also switch manually with `Ctrl+Alt+D`.
+- **Five trigger points**: While working, After work, Back in session, Basic rules, and On enable.
+- **Two kinds of rules**: JavaScript running in the webpage, including Tampermonkey userscripts, and commands running on your computer.
+- **Editable and shareable**: Rules and script resources travel with a Coffice as a package. You do not need to edit plugin code.
+- **Stored locally**: Settings, rules, and script storage stay in the current DSH profile.
+- **Localized UI and docs**: The settings panel and documentation are available in Simplified Chinese and English.
+
+## Installation
+
+Coffice has not been published to a plugin registry yet. Install it from source as a local plugin:
+
+1. You need DSH Desktop `^0.3.0-rc.2` and Node.js `>= 22.19.0` to build it.
+2. In the project directory, run:
+
+   ```sh
+   npm install
+   npm run build
+   ```
+
+3. In DSH's plugin manager, add this directory (the folder containing `package.json`) as a local plugin, then enable **Coffice**.
+
+`lib/` is included in the build output, so no extra service needs to be started. On first run, the example Coffice is written into the current profile.
+
+## Usage
+
+Open **Coffice** in the sidebar to reach its settings. The tabs at the top switch between Coffices or import another package. **General** holds global switches and appearance settings; the **Current** tab holds the selected Coffice's own rules.
+
+- **General**
+  - **Enable Coffice**: the master switch. Turning it off pauses the webpage and ends services started by the plugin.
+  - **Auto-enter while working**: shows Coffice when the current chat starts working. Turning it off still leaves manual switching available.
+  - **Focus mode**: stops automatic switching without affecting manual switching or the shortcut.
+  - **Mute Coffice**: mutes pages only, not DSH notifications.
+  - **Session layer opacity**, the **Toggle shortcut** (fixed to `Ctrl+Alt+D`), **Back to session**, and **Reload**.
+- **Current Coffice**
+  - **Edit** its name and URL, **Export .zip** to share it, or **Delete** it. Deleting also removes its rules, resources, and related services.
+  - Each rule group has its own switch, and every rule can be enabled or disabled independently.
+  - Click **?** next to a group title for a short explanation of that group's rules.
+  - **Resources** hold reusable script snippets or text files for the Coffice. Rules reference them through `@require`.
+
+The webpage view uses its own browser partition, so some sites may ask you to sign in inside Coffice. If the Coffice's page is unavailable, your conversation is unaffected.
+
+## Rules
+
+A rule runs only when the master switch is on, its group is enabled, and the individual rule is enabled.
+
+| Rule group | When it triggers | Typical use |
+| --- | --- | --- |
+| **While working** | The current chat starts working and Coffice is above the conversation layer. If the page is still loading, the rules catch up after it loads. | Start playback, mute, enlarge a video |
+| **After work** | A round changes from working or waiting to done or error. | Pause playback, tidy the page |
+| **Back in session** | Coffice gives the session layer its place back: an approval or question, an error, a finished turn, auto-enter turned off, another automatic return, or a manual switch. Also applies when you return to the same chat that is still working. | Keep playing underneath the session |
+| **Basic rules** | Scripts run on every page load. Commands ask for confirmation when the master switch or this group is turned on. Scripts also run immediately when the group is turned on. | Autoplay next, page enhancements |
+| **On enable** | The master switch changes from off to on. Runs once. | Check the page, prepare playback |
+
+### Page scripts
+
+Page scripts run inside the Coffice webpage. They can be plain JavaScript or carry Tampermonkey metadata. The rule editor can also import a `.user.js` file or URL.
+
+```js
+// Control the media selected by Coffice
+coffice.play({ muted: true });
+
+// You can also call
+coffice.pause();
+coffice.setAutoContinue(false);
+
+// Context for the current trigger
+coffice.context; // { room, group, phase, position, url, title }
+```
+
+- Supports `@match`, `@include`, and `@exclude` to choose pages, `@require` and `@resource` for dependencies, and common `GM_*` storage and request APIs.
+- `@require` accepts Coffice resources such as `./resources/...` as well as public HTTP(S) URLs. Remote scripts are fetched and cached by DSH; you do not need to disable the sandbox.
+- `@run-at document-idle` (the default) runs after the page has loaded. Earlier timings are approximated at the `dom-ready` stage.
+- Userscripts also get the matching async `GM_*` helpers. `GM_setValue` and related values are stored separately for each Coffice and rule.
+
+### Local commands
+
+Local commands run on your computer under your own account. Coffice asks for confirmation before every run, which makes them a good fit for starting or stopping a local program rather than manipulating webpage content.
+
+- With "Run as a service" off, the command runs once per trigger.
+- As a service, the command keeps running until its rule is disabled or deleted, the Coffice is deleted, or the master switch is turned off.
+- Only allow commands you trust. Inspect the scripts and commands in an unfamiliar Coffice before importing it.
+
+## Coffice packages
+
+A Coffice is made up of a webpage URL, group switches, rules, and resources. **Import** in the settings accepts a `.zip`, a folder containing `room.json`, or pasted JSON. When an `id` already exists, Coffice asks before replacing it. Importing does not run a rule immediately. After import, that Coffice becomes current; if the master switch is already on, its scripts can fire from the usual group triggers, while local commands still require confirmation each time.
+
+An exported zip contains `room.json` and an optional `resources/` folder at its root. Import also accepts both inside one top-level folder. The layout is roughly:
+
+```text
+room.json
+resources/
+  helper.js
+```
+
+An example `room.json` (other rule groups omitted):
+
+```json
+{
+  "format": "dsh-coffice.room.v2",
+  "id": "my-coffice",
+  "label": "My Coffice",
+  "url": "https://example.com/",
+  "ruleGroups": {
+    "working": true,
+    "after": true,
+    "returnSession": true,
+    "basic": true,
+    "switchOn": true
+  },
+  "rules": {
+    "working": [
+      {
+        "id": "start-play",
+        "type": "script",
+        "name": "Play when work starts",
+        "enabled": true,
+        "source": "coffice.play({ muted: true });"
+      }
+    ]
+  }
+}
+```
+
+- `id` may use lowercase letters, digits, and hyphens, must start with a lowercase letter or digit, and is at most 32 characters.
+- Scripts live in `source`. A local command uses `type: "command"` with a `command` field, and adds `service: true` to run as a service.
+- Page URLs must use HTTP(S). Local and LAN addresses are rejected.
+- Script rules are capped at 60,000 characters, commands at 2,000, and each group at 24 rules. A Coffice may hold up to 32 resource files, 64 KB each and 256 KB in total; remote scripts pulled in by one rule through `@require` are capped at 512 KB.
+- Exports leave out your script storage, remote cache, settings, and sign-in state.
+
+The bundled Douyin example lives in `seed/rooms/douyin`. It is copied into the profile on the first run only. Deleting the example Coffice and upgrading the plugin will not bring it back.
+
+## Where data lives
+
+Everything is kept under `.dsh-coffice/` in the current DSH profile directory:
+
+```text
+.dsh-coffice/
+  settings.json                 # General settings, current Coffice, playback preferences
+  rooms/<id>/room.json          # Coffice definition and rules
+  rooms/<id>/resources/         # Coffice resource files
+  gm/<room-id>/<rule-id>.json   # Userscript storage (GM_*) for a rule
+  .cache/remote-resources/      # Remote script cache
+```
+
+Profiles are isolated from one another. Deleting the Coffice directory or plugin does not delete website sign-in sessions already stored in the browser.
+
+## Development
+
+```sh
+npm run build   # bundle src/ into lib/
+npm run check   # build and syntax-check generated files
+npm test        # build and run logic, host, and bilingual copy tests
+```
+
+- Runtime entry points: `lib/index.js` (host) and `lib/client.js` (web client).
+- Source: `src/host.js` for the host, `src/client.js` for the client, `src/logic.js` and `src/rooms.js` for rule and data validation, and `src/scripts.js` / `src/userscripts.js` for script wrappers.
+- Bilingual copy lives in `src/i18n.js` (UI) and `src/host-i18n.js` (host errors).
+- The plugin supports DSH Desktop only and requires the DSH version declared in `engines.dsh`.
+
+## License
+
+MIT.

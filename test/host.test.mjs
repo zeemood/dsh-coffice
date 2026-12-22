@@ -26,12 +26,12 @@ function mount(t, profileDir, extra = {}) {
   }
   apply(ctx, { profileDir: root, seedDir: SEED, ...extra })
   assert.equal(typeof handler, 'function')
-  async function request(method, pathname, body, contentType = 'application/json') {
+  async function request(method, pathname, body, contentType = 'application/json', extraHeaders = {}) {
     const payload = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
     const req = Readable.from(payload)
     req.method = method
     req.url = pathname
-    req.headers = {}
+    req.headers = { ...extraHeaders }
     if (contentType) req.headers['content-type'] = contentType
     const res = {
       status: 0, text: '',
@@ -152,6 +152,20 @@ test('command endpoint validates input and stop-all clears tracked tasks', async
     if (live.length === 0) break
   }
   assert.deepEqual(live, [], 'stop-all terminates every task it started')
+})
+
+test('the Host localizes error responses from Accept-Language', async (t) => {
+  const h = mount(t)
+  const payload = { url: 'http://127.0.0.1/steal.js' }
+  const english = await h.request('POST', PREFIX + '/resource/fetch', payload, 'application/json', { 'accept-language': 'en-US' })
+  assert.equal(english.status, 400)
+  assert.equal(english.body.error, 'Local and private-network addresses are not allowed')
+  const chinese = await h.request('POST', PREFIX + '/resource/fetch', payload, 'application/json', { 'accept-language': 'zh-CN' })
+  assert.equal(chinese.status, 400)
+  assert.equal(chinese.body.error, '不允许从本机或内网地址加载资源')
+  const missing = await h.request('POST', PREFIX + '/room/export', { id: 'missing' }, 'application/json', { 'accept-language': 'en' })
+  assert.equal(missing.status, 404)
+  assert.equal(missing.body.error, 'Coffice not found')
 })
 
 test('remote @require resources are fetched by the Host, cached in the profile and never use guest CORS', async (t) => {

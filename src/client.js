@@ -278,9 +278,9 @@ function setupRuntime(ctx) {
   dialog.hidden = true
   const dialogBody = dom('div', { className: 'dwb-dialogBody' })
   const closeBtn = dom('button', { type: 'button', className: 'dwb-close', text: '×', 'aria-label': t('dialog.close'), title: t('dialog.close') })
+  const dialogTitle = dom('h2', { className: 'dwb-title', text: t('panel.settings') })
   const card = dom('div', { className: 'dwb-card' },
-    dom('div', { className: 'dwb-dialogHead' },
-      dom('h2', { className: 'dwb-title', text: t('panel.settings') }), closeBtn),
+    dom('div', { className: 'dwb-dialogHead' }, dialogTitle, closeBtn),
     dialogBody)
   dialog.appendChild(card)
   controls.appendChild(dialog)
@@ -308,6 +308,7 @@ function setupRuntime(ctx) {
   let workspaceLoading = false
   let workspaceError = ''
   let workspaceRoot = ''
+  let localeRemountPending = false
   let suppressPersist = true
   let saveTimer = null
   let savePending = null
@@ -512,7 +513,7 @@ function setupRuntime(ctx) {
   async function readWorkspaceStatus() {
     try {
       if (typeof fetch !== 'function') return null
-      const response = await fetch('/dsh-coffice/state', { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+      const response = await fetch('/dsh-coffice/state', { method: 'GET', credentials: 'same-origin', cache: 'no-store', headers: { 'Accept-Language': hostLanguage() } })
       const data = await response.json().catch(() => null)
       if (response && response.ok === true && data && data.ok === true) return data
       workspaceError = (data && data.error) || ('HTTP ' + (response ? response.status : '?'))
@@ -536,7 +537,7 @@ function setupRuntime(ctx) {
     try {
       const response = await hostRequest('/state', payload)
       if (!response || response.ok !== true) {
-        workspaceError = (response && response.error) || '写入伴工室配置失败'
+        workspaceError = (response && response.error) || t('settings.saveError')
       } else {
         workspaceError = ''
         if (response.root) workspaceRoot = response.root
@@ -570,14 +571,13 @@ function setupRuntime(ctx) {
     engine.setPrefs({})
   }
 
-  function mountSettingsForm(container, variant) {
+  function buildSettingsForm(container, variant) {
     container.textContent = ''
     const form = dom('div', { className: 'dwb-form' })
     container.appendChild(form)
 
     if (variant === 'panel') {
       form.appendChild(dom('h1', { className: 'dwb-title', text: t('panel.title') }))
-      form.appendChild(dom('p', { className: 'dwb-sub', text: t('panel.desc') }))
     }
     if (!supported) {
       form.appendChild(dom('div', { className: 'dwb-banner' },
@@ -591,7 +591,7 @@ function setupRuntime(ctx) {
     form.appendChild(statusBar)
 
     let activeTab = defaultRoomId(engine.getSnapshot().prefs)
-    let tabsBar = dom('div', { className: 'dwb-tabs', role: 'tablist', 'aria-label': '伴工室配置' })
+    let tabsBar = dom('div', { className: 'dwb-tabs', role: 'tablist', 'aria-label': t('panel.settings') })
     let tabSig = ''
     let paneHost = dom('div', { className: 'dwb-paneHost' })
     let paneSig = ''
@@ -606,15 +606,16 @@ function setupRuntime(ctx) {
     let toolOverlay = null
     let toolCleanup = null
     function closeTool() {
-      if (toolCleanup) { try { toolCleanup() } catch (error) {} toolCleanup = null }
-      if (toolOverlay) { try { toolOverlay.remove() } catch (error) {} }
-      toolOverlay = null
+    if (toolCleanup) { try { toolCleanup() } catch (error) {} toolCleanup = null }
+    if (toolOverlay) { try { toolOverlay.remove() } catch (error) {} }
+    toolOverlay = null
+    if (localeRemountPending) Promise.resolve().then(flushLocaleRemount)
     }
     function openTool(title) {
       closeTool()
       const overlay = dom('div', { className: 'dwb-dialog dwb-toolOverlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': title })
       const body = dom('div', { className: 'dwb-dialogBody' })
-      const closeBtn = dom('button', { type: 'button', className: 'dwb-close', text: '×', 'aria-label': '关闭', title: '关闭' })
+      const closeBtn = dom('button', { type: 'button', className: 'dwb-close', text: '×', 'aria-label': t('dialog.close'), title: t('dialog.close') })
       const card = dom('div', { className: 'dwb-card dwb-toolCard' },
         dom('div', { className: 'dwb-dialogHead' }, dom('h2', { className: 'dwb-title', text: title }), closeBtn), body)
       overlay.appendChild(card)
@@ -673,43 +674,43 @@ function setupRuntime(ctx) {
     }
 
     function openRoomEditor(existing) {
-      const { body } = openTool('编辑伴工室')
-      const labelInput = makeTextInput(existing ? existing.label : '', '例如：午休小剧场')
+      const { body } = openTool(t('roomDialog.edit'))
+      const labelInput = makeTextInput(existing ? existing.label : '', t('roomDialog.namePlaceholder'))
       const urlInput = makeTextInput(existing ? existing.url : '', 'https://example.com/')
-      const descInput = makeTextInput(existing ? (existing.desc || '') : '', '一句话描述（可选）')
+      const descInput = makeTextInput(existing ? (existing.desc || '') : '', t('roomDialog.descPlaceholder'))
       const msg = dom('div', { className: 'dwb-msg' })
-      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '保存' })
-      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: t('common.save') })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: t('common.cancel') })
       cancel.addEventListener('click', closeTool)
       save.addEventListener('click', () => {
         const label = labelInput.value.trim()
-        if (!label) { msg.dataset.kind = 'error'; msg.textContent = '请填写伴工室名称'; return }
+        if (!label) { msg.dataset.kind = 'error'; msg.textContent = t('roomDialog.nameRequired'); return }
         const checked = validateCustomUrl(urlInput.value)
         if (!checked.ok) { msg.dataset.kind = 'error'; msg.textContent = urlMessage(urlInput.value).text; return }
         const desc = descInput.value.trim().slice(0, 200)
         const prefs = engine.getSnapshot().prefs
-        if (!existing) { msg.dataset.kind = 'error'; msg.textContent = '请通过导入压缩包添加伴工室'; return }
+        if (!existing) { msg.dataset.kind = 'error'; msg.textContent = t('roomDialog.importOnly'); return }
         const next = (prefs.userRooms || []).map((room) => room.id === existing.id ? { ...room, label: label.slice(0, 40), url: checked.url, desc } : room)
         engine.setPrefs({ userRooms: next })
         closeTool()
       })
-      body.append(field('名称', labelInput, '显示在标签和顶部状态胶囊旁。'), field('网页链接', urlInput, '仅 http / https，不接受本机或局域网地址。'), field('描述', descInput), msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
+      body.append(field(t('roomDialog.name'), labelInput, t('roomDialog.nameHelp')), field(t('roomDialog.url'), urlInput, t('roomDialog.urlHelp')), field(t('roomDialog.desc'), descInput), msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
       try { labelInput.focus() } catch (error) {}
     }
 
     function incomingRoomFromJson(text) {
       const raw = JSON.parse(text)
-      if (!raw || typeof raw !== 'object') throw new Error('不是有效的伴工室配置')
+      if (!raw || typeof raw !== 'object') throw new Error(t('importDialog.invalid'))
       if (raw.format === 'dsh-coffice.room.v1' || raw.pack === true) {
         const parsed = parseRoomPack(raw)
-        if (!parsed.ok) throw new Error('旧版插件包无效：' + parsed.error)
+        if (!parsed.ok) throw new Error(t('importDialog.legacyInvalid', { error: parsed.error }))
         const pack = parsed.pack
         return { room: { ...pack.room, ruleGroups: { ...DEFAULT_RULE_GROUPS }, login: false, resources: {} }, rules: pack.rules }
       }
       const id = raw.id
-      if (!validRoomId(id)) throw new Error('房间标识无效（仅小写字母/数字/-）')
+      if (!validRoomId(id)) throw new Error(t('importDialog.roomIdInvalid'))
       const room = normalizeUserRooms([{ id, label: raw.label || raw.name, url: raw.url, desc: raw.desc || raw.description, login: raw.login === true, ruleGroups: normalizeRuleGroups(raw.ruleGroups), resources: normalizeResources(raw.resources) }])[0]
-      if (!room) throw new Error('伴工室名称或链接无效')
+      if (!room) throw new Error(t('importDialog.roomInvalid'))
       const rules = normalizeCustomRules({ [id]: raw.rules && typeof raw.rules === 'object' ? raw.rules : {} })[id] || emptyRuleGroups()
       return { room, rules }
     }
@@ -717,7 +718,7 @@ function setupRuntime(ctx) {
     function installIncomingRoom(room, rules) {
       const prefs = engine.getSnapshot().prefs
       const exists = (prefs.userRooms || []).some((item) => item.id === room.id)
-      if (exists && !confirmAction('已有标识为「' + room.id + '」的伴工室，用导入的配置覆盖它吗？')) return false
+      if (exists && !confirmAction(t('importDialog.overwriteConfirm', { id: room.id }))) return false
       const nextRooms = [...(prefs.userRooms || []).filter((item) => item.id !== room.id), room]
       const nextRules = { ...(prefs.customRules || {}), [room.id]: rules }
       activeTab = room.id
@@ -728,18 +729,18 @@ function setupRuntime(ctx) {
     async function importZipFile(file) {
       const bytes = await file.arrayBuffer()
       const response = await hostRequest('/room/import', { archive: bufferToBase64(bytes) })
-      if (!response || response.ok !== true || !response.room) throw new Error((response && response.error) || '压缩包无法读取')
+      if (!response || response.ok !== true || !response.room) throw new Error((response && response.error) || t('importDialog.zipReadError'))
       const incoming = response.room
       const rules = normalizeCustomRules({ [incoming.id]: incoming.rules || {} })[incoming.id] || emptyRuleGroups()
       const room = normalizeUserRooms([{ ...incoming, rules: undefined, ruleGroups: normalizeRuleGroups(incoming.ruleGroups), resources: normalizeResources(incoming.resources) }])[0]
-      if (!room) throw new Error('压缩包里的 room.json 无效')
+      if (!room) throw new Error(t('importDialog.zipRoomInvalid'))
       installIncomingRoom(room, rules)
     }
 
     async function importFolderFiles(fileList) {
       const files = Array.from(fileList || [])
       const roomFiles = files.filter((file) => /(^|\/)room\.json$/i.test(file.webkitRelativePath || file.name))
-      if (roomFiles.length === 0) throw new Error('文件夹里没有 room.json')
+      if (roomFiles.length === 0) throw new Error(t('importDialog.noRoomJson'))
       roomFiles.sort((a, b) => (a.webkitRelativePath || '').length - (b.webkitRelativePath || '').length)
       const chosen = roomFiles[0]
       const rel = chosen.webkitRelativePath || chosen.name
@@ -759,10 +760,10 @@ function setupRuntime(ctx) {
     }
 
     function openImportEditor() {
-      const { body } = openTool('导入伴工室')
-      const ta = makeTextArea('', '也可以直接粘贴 room.json / 旧版插件包 JSON…')
+      const { body } = openTool(t('importDialog.title'))
+      const ta = makeTextArea('', t('importDialog.placeholder'))
       ta.classList.add('dwb-usSource')
-      ta.setAttribute('aria-label', '伴工室 JSON')
+      ta.setAttribute('aria-label', t('importDialog.aria'))
       const msg = dom('div', { className: 'dwb-msg' })
       const setBusy = (text) => { msg.dataset.kind = 'ok'; msg.textContent = text }
       const showError = (error) => { msg.dataset.kind = 'error'; msg.textContent = String(error && error.message || error) }
@@ -771,47 +772,47 @@ function setupRuntime(ctx) {
       zipFile.addEventListener('change', () => {
         const file = zipFile.files && zipFile.files[0]
         if (!file) return
-        setBusy('正在读取 ' + file.name + '…')
+        setBusy(t('importDialog.readingFile', { name: file.name }))
         const job = /\.zip$/i.test(file.name) || file.type === 'application/zip'
           ? importZipFile(file)
           : file.text().then((text) => { const inc = incomingRoomFromJson(text); installIncomingRoom(inc.room, inc.rules) })
         Promise.resolve(job).then(() => { closeTool() }).catch(showError).finally(() => { try { zipFile.value = '' } catch (error) {} })
       })
-      const zipLabel = dom('label', { className: 'dwb-btn dwb-btnPrimary', text: '选择 zip 压缩包…' }, zipFile)
+      const zipLabel = dom('label', { className: 'dwb-btn dwb-btnPrimary', text: t('importDialog.zip') }, zipFile)
       const folder = document.createElement('input')
       folder.type = 'file'; folder.multiple = true; folder.style.display = 'none'
       try { folder.webkitdirectory = true } catch (error) {}
       folder.addEventListener('change', () => {
         if (!folder.files || folder.files.length === 0) return
-        setBusy('正在读取文件夹…')
+        setBusy(t('importDialog.readingFolder'))
         Promise.resolve(importFolderFiles(folder.files)).then(() => { closeTool() }).catch(showError).finally(() => { try { folder.value = '' } catch (error) {} })
       })
-      const folderLabel = dom('label', { className: 'dwb-btn', text: '选择房间文件夹…' }, folder)
-      const install = dom('button', { type: 'button', className: 'dwb-btn', text: '安装上面的 JSON' })
-      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      const folderLabel = dom('label', { className: 'dwb-btn', text: t('importDialog.folder') }, folder)
+      const install = dom('button', { type: 'button', className: 'dwb-btn', text: t('importDialog.install') })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: t('common.cancel') })
       cancel.addEventListener('click', closeTool)
       install.addEventListener('click', () => {
         try { const inc = incomingRoomFromJson(ta.value); if (installIncomingRoom(inc.room, inc.rules)) closeTool() } catch (error) { showError(error) }
       })
       body.append(
-        dom('p', { className: 'dwb-sub', text: '推荐导入 zip：把一个伴工室目录（例如抖音的 userRooms/douyin，里面有 room.json 和 resources/）压缩后选择；也可以选择整个房间文件夹，或粘贴 room.json 文本。同名伴工室会先询问再覆盖。' }),
+        dom('p', { className: 'dwb-sub', text: t('importDialog.desc') }),
         dom('div', { className: 'dwb-btnRow' }, zipLabel, folderLabel), ta, msg, dom('div', { className: 'dwb-btnRow' }, install, cancel))
     }
 
     function openExportEditor(roomId) {
-      const { body } = openTool('导出伴工室')
+      const { body } = openTool(t('exportDialog.title'))
       const msg = dom('div', { className: 'dwb-msg' })
-      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '下载 .zip' })
-      const close = dom('button', { type: 'button', className: 'dwb-btn', text: '关闭' })
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: t('exportDialog.download') })
+      const close = dom('button', { type: 'button', className: 'dwb-btn', text: t('common.close') })
       close.addEventListener('click', closeTool)
       save.addEventListener('click', () => {
         const snapshot = engine.getSnapshot()
         const room = (snapshot.prefs.userRooms || []).find((item) => item.id === roomId)
-        if (!room) { msg.dataset.kind = 'error'; msg.textContent = '伴工室不存在'; return }
-        msg.dataset.kind = 'ok'; msg.textContent = '正在打包…'
+        if (!room) { msg.dataset.kind = 'error'; msg.textContent = t('exportDialog.missing'); return }
+        msg.dataset.kind = 'ok'; msg.textContent = t('exportDialog.packing')
         const payloadRoom = { ...room, rules: null }
         hostRequest('/room/export', { id: roomId, room: { ...room, rules: (snapshot.prefs.customRules || {})[roomId] || emptyRuleGroups() } }).then((response) => {
-          if (!response || response.ok !== true || !response.archive) throw new Error((response && response.error) || '导出失败，Host 接口不可用')
+          if (!response || response.ok !== true || !response.archive) throw new Error((response && response.error) || t('exportDialog.failed'))
           const bytes = base64ToBytes(response.archive)
           const blob = new Blob([bytes], { type: 'application/zip' })
           const url = URL.createObjectURL(blob)
@@ -819,65 +820,65 @@ function setupRuntime(ctx) {
           link.href = url; link.download = response.filename || ('dsh-coffice-' + roomId + '.zip'); link.style.display = 'none'
           document.body.appendChild(link); link.click(); link.remove()
           setTimeout(() => { try { URL.revokeObjectURL(url) } catch (error) {} }, 15000)
-          msg.dataset.kind = 'ok'; msg.textContent = '已生成压缩包：room.json + resources/ 完整打包，可直接分享给其他伴工导入。'
+          msg.dataset.kind = 'ok'; msg.textContent = t('exportDialog.done')
         }).catch((error) => { msg.dataset.kind = 'error'; msg.textContent = String(error && error.message || error) })
       })
-      body.append(dom('p', { className: 'dwb-sub', text: '导出会包含这个伴工室的 room.json（名称、链接、四类规则、总开关规则）以及 resources/ 下的全部文件。解压后就是可直接放进 .dsh-coffice/rooms/ 的房间目录；其他伴工用「导入伴工室」选择压缩包或文件夹即可。' }), msg, dom('div', { className: 'dwb-btnRow' }, save, close))
+      body.append(dom('p', { className: 'dwb-sub', text: t('exportDialog.desc') }), msg, dom('div', { className: 'dwb-btnRow' }, save, close))
     }
 
     function openResourceEditor(roomId, existingKey) {
       const editing = typeof existingKey === 'string' ? existingKey : ''
       const editingRoom = (engine.getSnapshot().prefs.userRooms || []).find((item) => item.id === roomId)
       const editingText = editing && editingRoom && editingRoom.resources ? editingRoom.resources[editing] : ''
-      const { body } = openTool(editing ? '编辑资源文件' : '添加资源文件')
+      const { body } = openTool(t(editing ? 'resourceDialog.edit' : 'resourceDialog.add'))
       const nameInput = makeTextInput(editing, 'resources/helper.js')
       if (editing) nameInput.readOnly = true
-      const area = makeTextArea(editing && typeof editingText === 'string' ? editingText : '', '// 这里写 JS / JSON / 文本资源。规则开头用 // @require ./resources/helper.js 引入。\n// 也可以直接写 // @require https://example.com/lib.js 引用远程链接。')
+      const area = makeTextArea(editing && typeof editingText === 'string' ? editingText : '', t('resourceDialog.placeholder'))
       area.classList.add('dwb-usSource')
       const msg = dom('div', { className: 'dwb-msg' })
-      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '保存到 resources/' })
-      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: t('common.save') })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: t('common.cancel') })
       cancel.addEventListener('click', closeTool)
       save.addEventListener('click', () => {
         let name = editing || nameInput.value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
-        if (!name) { msg.dataset.kind = 'error'; msg.textContent = '请填写文件名，例如 resources/helper.js'; return }
+        if (!name) { msg.dataset.kind = 'error'; msg.textContent = t('resourceDialog.pathRequired'); return }
         if (!name.startsWith('resources/')) name = 'resources/' + name
         const prefs = engine.getSnapshot().prefs
         const room = (prefs.userRooms || []).find((item) => item.id === roomId)
         if (!room) return
         const probe = normalizeResources({ [name]: area.value })
-        if (!Object.prototype.hasOwnProperty.call(probe, name) || probe[name] !== area.value) { msg.dataset.kind = 'error'; msg.textContent = '文件名只能是字母数字 . _ -，大小不超过 64KB，总数不超过 32 个'; return }
+        if (!Object.prototype.hasOwnProperty.call(probe, name) || probe[name] !== area.value) { msg.dataset.kind = 'error'; msg.textContent = t('resourceDialog.invalid'); return }
         setActiveResources({ ...(room.resources || {}), [name]: area.value })
         closeTool()
       })
-      body.append(dom('p', { className: 'dwb-sub', text: '资源文件保存在 .dsh-coffice/rooms/' + roomId + '/resources/ 下。路径请用 resources/ 开头（可以加子目录）；建议只放自己信任的脚本。' }), field('文件路径', nameInput), field('文件内容', area), msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
+      body.append(dom('p', { className: 'dwb-sub', text: t('resourceDialog.note') }), field(t('resourceDialog.path'), nameInput), field(t('resourceDialog.content'), area), msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
       try { nameInput.focus() } catch (error) {}
     }
 
     function openRuleEditor(roomId, group, existing) {
-      const { body } = openTool(existing ? '编辑伴工规则' : '添加伴工规则')
-      const nameInput = makeTextInput(existing ? existing.name : '', '例如：开工先静音')
+      const { body } = openTool(t(existing ? 'ruleDialog.edit' : 'ruleDialog.add'))
+      const nameInput = makeTextInput(existing ? existing.name : '', t('ruleDialog.namePlaceholder'))
       const typeSelect = document.createElement('select')
       typeSelect.className = 'dwb-select'
-      for (const item of [['script', '网页脚本（注入伴工室页面）'], ['command', '本机命令（运行前会再次确认）']]) {
+      for (const item of [['script', t('ruleDialog.typeScript')], ['command', t('ruleDialog.typeCommand')]]) {
         const option = document.createElement('option'); option.value = item[0]; option.textContent = item[1]; typeSelect.appendChild(option)
       }
       typeSelect.value = existing && existing.type === 'command' ? 'command' : 'script'
-      const scriptArea = makeTextArea(existing ? existing.source : '', "// 在当前伴工室页面里执行的 JavaScript\n// 可以引入本房间资源或远程链接：\n// @require ./resources/helper.js\n// @require https://example.com/lib.js\ncoffice.play({ muted: false });\n")
+      const scriptArea = makeTextArea(existing ? existing.source : '', t('ruleDialog.scriptPlaceholder'))
       scriptArea.classList.add('dwb-usSource')
-      scriptArea.setAttribute('aria-label', '规则脚本')
-      const cmdInput = makeTextInput(existing ? existing.command : '', '例如：start \"\" \"C:\\Tools\\app.exe\"')
+      scriptArea.setAttribute('aria-label', t('ruleDialog.scriptAria'))
+      const cmdInput = makeTextInput(existing ? existing.command : '', t('ruleDialog.commandPlaceholder'))
       const serviceCheck = document.createElement('input')
       serviceCheck.type = 'checkbox'; serviceCheck.className = 'dwb-check'; serviceCheck.setAttribute('role', 'switch')
       serviceCheck.checked = existing ? existing.service === true : true
-      const scriptWrap = field('网页脚本', scriptArea, '支持篡改猴元数据（@name / @match / @include / @exclude / @run-at / @resource / @grant）。可用 coffice.play / pause / setAutoContinue / context 控制伴工室，也可用 GM_getValue、GM_setValue、GM_addStyle 等常用 GM_* API；用 // @require ./resources/xxx.js 引入房间资源，或用 // @require https://… 引入远程链接（Host 下载并缓存，规则执行时内联）。')
+      const scriptWrap = field(t('ruleDialog.script'), scriptArea, t('ruleDialog.scriptHelp'))
       const tmInfo = dom('div', { className: 'dwb-sub', 'aria-live': 'polite' })
       let nameTouched = Boolean(existing && existing.name)
       nameInput.addEventListener('input', () => { nameTouched = true })
       function refreshMeta(autoName) {
         const info = inspectRuleScript(scriptArea.value)
         if (!info.tampermonkey) {
-          tmInfo.textContent = '普通伴工脚本：在当前伴工室的页面加载后执行。'
+          tmInfo.textContent = t('ruleDialog.normalScript')
           return
         }
         const bits = []
@@ -885,9 +886,12 @@ function setupRuntime(ctx) {
         if (info.version) bits.push('v' + info.version)
         if (info.description) bits.push(info.description.slice(0, 60))
         bits.push('@run-at ' + info.runAt)
-        bits.push(info.matches.length ? '匹配 ' + info.matches.slice(0, 2).join(' / ') + (info.matches.length > 2 ? ' 等 ' + info.matches.length + ' 条' : '') : '未写 @match/@include，房间内所有页面生效')
+        if (info.matches.length) {
+          const shown = info.matches.slice(0, 2).join(' / ')
+          bits.push(info.matches.length > 2 ? t('ruleDialog.metaMatchesMore', { list: shown, count: info.matches.length }) : t('ruleDialog.metaMatches', { list: shown }))
+        } else bits.push(t('ruleDialog.metaAllPages'))
         if (info.grants.length) bits.push('@grant ' + info.grants.slice(0, 5).join(' '))
-        tmInfo.textContent = '篡改猴脚本元数据：' + bits.join(' · ')
+        tmInfo.textContent = t('ruleDialog.userScript', { details: bits.join(' · ') })
         if (autoName && info.name && !nameTouched && !nameInput.value.trim()) nameInput.value = info.name
       }
       scriptArea.addEventListener('input', () => refreshMeta(true))
@@ -902,48 +906,48 @@ function setupRuntime(ctx) {
           refreshType()
           nameTouched = false
           refreshMeta(true)
-          msg.dataset.kind = 'ok'; msg.textContent = '已读取脚本文件 ' + file.name + '；规则名称和元数据已自动识别。'
-        }).catch((error) => { msg.dataset.kind = 'error'; msg.textContent = '读取脚本失败：' + String(error && error.message || error) }).finally(() => { try { tmFile.value = '' } catch (error) {} })
+          msg.dataset.kind = 'ok'; msg.textContent = t('ruleDialog.loadedFile', { name: file.name })
+        }).catch((error) => { msg.dataset.kind = 'error'; msg.textContent = t('ruleDialog.readFailed', { error: String(error && error.message || error) }) }).finally(() => { try { tmFile.value = '' } catch (error) {} })
       })
       const scriptUrl = makeTextInput('', 'https://example.com/script.user.js')
       scriptUrl.classList.add('dwb-usLinkInput')
-      scriptUrl.setAttribute('aria-label', '脚本链接')
-      const importLink = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '从链接导入' })
+      scriptUrl.setAttribute('aria-label', t('ruleDialog.urlAria'))
+      const importLink = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: t('ruleDialog.importUrl') })
       let importSeq = 0
       importLink.addEventListener('click', () => {
         const normalized = normalizeRuleImportUrl(scriptUrl.value)
         if (!normalized.ok) {
           msg.dataset.kind = 'error'
-          msg.textContent = normalized.error === 'empty' ? '请输入 .user.js 链接' : normalized.error === 'protocol' ? '只支持 http / https 链接' : '链接格式不正确'
+          msg.textContent = normalized.error === 'empty' ? t('ruleDialog.urlEmpty') : normalized.error === 'protocol' ? t('ruleDialog.urlProtocol') : t('ruleDialog.urlInvalid')
           return
         }
         const token = ++importSeq
         importLink.disabled = true
-        importLink.textContent = '下载中…'
+        importLink.textContent = t('ruleDialog.downloading')
         msg.dataset.kind = ''
-        msg.textContent = '正在通过 Host 下载脚本…'
+        msg.textContent = t('ruleDialog.fetching')
         Promise.resolve(hostRequest('/resource/fetch', { url: normalized.url })).then((response) => {
           if (token !== importSeq) return
           if (!response || response.ok !== true || typeof response.content !== 'string') {
             msg.dataset.kind = 'error'
-            msg.textContent = '读取脚本失败：' + String(response && response.error || '无法访问该链接')
+            msg.textContent = t('ruleDialog.readFailed', { error: String(response && response.error || t('ruleDialog.unreachable')) })
             return
           }
           const text = response.content.replace(/^\uFEFF/, '')
           if (!text.trim()) {
             msg.dataset.kind = 'error'
-            msg.textContent = '该链接返回了空内容'
+            msg.textContent = t('ruleDialog.emptyContent')
             return
           }
           if (/^\s*</.test(text)) {
             msg.dataset.kind = 'error'
-            msg.textContent = '该链接返回的是网页而不是脚本；请填写 .user.js 的原始文件（raw）链接。'
+            msg.textContent = t('ruleDialog.htmlContent')
             return
           }
           const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(text).length : text.length
           if (bytes > RULE_SOURCE_MAX) {
             msg.dataset.kind = 'error'
-            msg.textContent = '脚本超过单条规则 ' + Math.round(RULE_SOURCE_MAX / 1000) + 'KB 上限，请精简后再导入。'
+            msg.textContent = t('ruleDialog.tooLarge', { kb: Math.round(RULE_SOURCE_MAX / 1000) })
             return
           }
           scriptArea.value = text
@@ -952,24 +956,24 @@ function setupRuntime(ctx) {
           nameTouched = false
           refreshMeta(true)
           msg.dataset.kind = 'ok'
-          msg.textContent = '已从链接读取脚本' + (response.cached ? '（Host 缓存）' : '') + '；规则名称和元数据已自动识别。'
+          msg.textContent = t(response.cached ? 'ruleDialog.loadedScriptCached' : 'ruleDialog.loadedScript')
         }).catch((error) => {
           if (token !== importSeq) return
           msg.dataset.kind = 'error'
-          msg.textContent = '读取脚本失败：' + String(error && error.message || error)
+          msg.textContent = t('ruleDialog.readFailed', { error: String(error && error.message || error) })
         }).finally(() => {
           if (token !== importSeq) return
           importLink.disabled = false
-          importLink.textContent = '从链接导入'
+          importLink.textContent = t('ruleDialog.importUrl')
         })
       })
       scriptWrap.appendChild(tmInfo)
-      scriptWrap.appendChild(dom('div', { className: 'dwb-btnRow' }, dom('label', { className: 'dwb-btn dwb-btnSmall', text: '导入 .user.js 文件…' }, tmFile)))
+      scriptWrap.appendChild(dom('div', { className: 'dwb-btnRow' }, dom('label', { className: 'dwb-btn dwb-btnSmall', text: t('ruleDialog.importFile') }, tmFile)))
       scriptWrap.appendChild(dom('div', { className: 'dwb-usLinkRow' }, scriptUrl, importLink))
       const commandWrap = dom('div', null,
-        field('本机命令', cmdInput, '命令在本机执行，权限与 DSH 相同。只运行你信任的命令，并用引号包住带空格的路径。每次执行前都会列出完整命令并要求确认。'),
-        dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', text: '作为服务运行：关闭总开关时终止我启动的进程' })), dom('label', { className: 'dwb-switch' }, serviceCheck, dom('span', { className: 'dwb-slider' }))),
-        dom('div', { className: 'dwb-warning', text: '⚠ 安全提醒：伴工室配置可以携带脚本或命令。命令每次执行前都会列出完整内容并让你确认；总开关关闭、规则停用、房间删除或插件卸载时，本插件只终止自己启动的进程。' }))
+        field(t('ruleDialog.command'), cmdInput, t('ruleDialog.commandHelp')),
+        dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', text: t('ruleDialog.service') })), dom('label', { className: 'dwb-switch' }, serviceCheck, dom('span', { className: 'dwb-slider' }))),
+        dom('div', { className: 'dwb-warning', text: t('ruleDialog.security') }))
       const msg = dom('div', { className: 'dwb-msg' })
       const refreshType = () => {
         const isCommand = typeSelect.value === 'command'
@@ -978,18 +982,18 @@ function setupRuntime(ctx) {
       }
       typeSelect.addEventListener('change', refreshType)
       refreshType()
-      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '保存' })
-      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: t('common.save') })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: t('common.cancel') })
       cancel.addEventListener('click', closeTool)
       save.addEventListener('click', () => {
         const type = typeSelect.value === 'command' ? 'command' : 'script'
         const name = nameInput.value.trim() || (type === 'script' ? inspectRuleScript(scriptArea.value).name : '')
-        if (!name) { msg.dataset.kind = 'error'; msg.textContent = '请填写规则名称'; return }
-        if (type === 'script' && !scriptArea.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = '请填写要执行的脚本'; return }
-        if (type === 'command' && !cmdInput.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = '请填写要运行的命令'; return }
+        if (!name) { msg.dataset.kind = 'error'; msg.textContent = t('ruleDialog.nameRequired'); return }
+        if (type === 'script' && !scriptArea.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = t('ruleDialog.scriptRequired'); return }
+        if (type === 'command' && !cmdInput.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = t('ruleDialog.commandRequired'); return }
         const raw = { id: existing ? existing.id : newLocalId('rule'), type, name, enabled: existing ? existing.enabled !== false : true, source: scriptArea.value, command: cmdInput.value, service: serviceCheck.checked }
         const normalized = normalizeCustomRule(raw)
-        if (!normalized) { msg.dataset.kind = 'error'; msg.textContent = '规则内容无效'; return }
+        if (!normalized) { msg.dataset.kind = 'error'; msg.textContent = t('ruleDialog.invalid'); return }
         const prefs = engine.getSnapshot().prefs
         const list = [...customGroupList(prefs, roomId, group)]
         const index = list.findIndex((item) => item.id === normalized.id)
@@ -998,7 +1002,7 @@ function setupRuntime(ctx) {
         updateCustomRules(roomId, group, list)
         closeTool()
       })
-      body.append(field('规则名称', nameInput), field('规则类型', typeSelect), scriptWrap, commandWrap, msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
+      body.append(field(t('ruleDialog.name'), nameInput), field(t('ruleDialog.type'), typeSelect), scriptWrap, commandWrap, msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
       refreshMeta(false)
       try { nameInput.focus() } catch (error) {}
     }
@@ -1008,7 +1012,7 @@ function setupRuntime(ctx) {
       const prefs = snapshot.prefs
       const list = rooms.list()
       const enabledId = prefs.source
-      const sig = activeTab + '|' + enabledId + '|' + workspaceLoaded + '|' + workspaceError + '|' + list.map((room) => room.id + '=' + roomLabel(room)).join('|')
+      const sig = ctx.locale.getSnapshot().active + '|' + activeTab + '|' + enabledId + '|' + workspaceLoaded + '|' + workspaceError + '|' + list.map((room) => room.id + '=' + roomLabel(room)).join('|')
       if (sig === tabSig) return
       tabSig = sig
       tabsBar.textContent = ''
@@ -1024,12 +1028,12 @@ function setupRuntime(ctx) {
         })
         tabsBar.appendChild(btn)
       }
-      addTab('general', '总则', '全局设置与当前启用的伴工室')
+      addTab('general', t('settings.tabGeneral'), t('settings.tabGeneral'))
       for (const room of list) {
         const isActive = room.id === enabledId
-        addTab(room.id, roomLabel(room), roomDesc(room) || roomLabel(room), isActive ? (prefs.enabled ? '启用中' : '当前') : '', isActive ? (prefs.enabled ? '当前启用中的伴工室' : '已选为当前伴工室；打开总开关后启用') : '点击切换并启用这个伴工室')
+        addTab(room.id, roomLabel(room), t('settings.tabSwitchTitle'), isActive ? t(prefs.enabled ? 'settings.tabEnabled' : 'settings.tabCurrent') : '', isActive ? t(prefs.enabled ? 'settings.tabEnabledTitle' : 'settings.tabCurrentTitle') : '')
       }
-      const importBtn = dom('button', { type: 'button', className: 'dwb-tab dwb-tabTool', text: '＋ 导入伴工室', title: '导入 zip 压缩包、房间文件夹或 room.json' })
+      const importBtn = dom('button', { type: 'button', className: 'dwb-tab dwb-tabTool', text: t('settings.importTab'), title: t('settings.importTabTitle') })
       importBtn.addEventListener('click', () => openImportEditor())
       tabsBar.append(importBtn)
     }
@@ -1039,8 +1043,6 @@ function setupRuntime(ctx) {
       const wrap = dom('div', { className: 'dwb-generalPane' })
       const bind = {}
       const fieldId = (key) => 'dwb-' + variant + '-g-' + key
-      const rootLine = dom('p', { className: 'dwb-kicker' })
-      wrap.appendChild(rootLine)
       // Explicit active-room selector. Editing a room tab still activates that room, but simply
       // visiting 总则 never changes the active room; this dropdown makes that state obvious.
       const roomSelect = document.createElement('select')
@@ -1053,8 +1055,7 @@ function setupRuntime(ctx) {
       bind.source = roomSelect
       const roomRow = dom('div', { className: 'dwb-row' },
         dom('div', { className: 'dwb-rowText' },
-          dom('label', { className: 'dwb-rowLabel', htmlFor: roomSelect.id, text: '当前启用的伴工室' }),
-          dom('span', { className: 'dwb-rowDesc', text: '选择一个伴工室作为当前生效者：浮到顶层、自动连播和 Ctrl+Alt+D 都用它。标签右上角有「当前」或「启用中」标记；仅点开总则不会改选。' })),
+          dom('label', { className: 'dwb-rowLabel', htmlFor: roomSelect.id, text: t('settings.currentRoom') })),
         dom('div', { className: 'dwb-inline' }, roomSelect))
       function toggleRow(prefKey, label, desc) {
         const input = document.createElement('input')
@@ -1067,12 +1068,11 @@ function setupRuntime(ctx) {
       }
       const enableNote = dom('div', { className: 'dwb-warning' })
       wrap.appendChild(dom('div', { className: 'dwb-section dwb-firstSection' },
-        dom('h3', { className: 'dwb-sectionTitle', text: '总则 · 全局开关' }),
         roomRow,
-        toggleRow('enabled', '来一趟伴工室', '打开后按规则运行当前伴工室，并触发「打开总开关时」规则；关闭会暂停并释放网页层，终止本插件为规则启动的进程。没有伴工室配置时总开关不可打开。'),
-        toggleRow('autoSwitch', '干活时自动进入', '当前正在看的对话真正开始干活时，自动把当前伴工室浮到会话层上方；等待你处理、完成或出错时自动回到会话层。'),
-        toggleRow('dnd', '专注模式', '临时关闭自动切层，手动撤销可用快捷键切换。'),
-        toggleRow('muteRoom', '静音伴工室', '总则级静音：只把伴工室网页里的声音静音（包括站内自动播放和连播），不会静音 DSH 会话的审批、完成等提示音。关闭后是否静音由各伴工室自己的规则决定。'),
+        toggleRow('enabled', t('settings.enabled'), t('settings.enabledDesc')),
+        toggleRow('autoSwitch', t('settings.autoSwitch'), t('settings.autoSwitchDesc')),
+        toggleRow('dnd', t('settings.dnd'), t('settings.dndDesc')),
+        toggleRow('muteRoom', t('settings.muteRoom'), t('settings.muteRoomDesc')),
         enableNote))
 
       const range = document.createElement('input')
@@ -1081,12 +1081,12 @@ function setupRuntime(ctx) {
       range.addEventListener('input', () => { engine.setPrefs({ sessionOpacity: Number(range.value) }) })
       const opacityValue = dom('span', { className: 'dwb-value' })
       wrap.appendChild(dom('div', { className: 'dwb-section' },
-        dom('h3', { className: 'dwb-sectionTitle', text: '总则 · 外观与快捷键' }),
+        dom('h3', { className: 'dwb-sectionTitle', text: t('settings.appearanceTitle') }),
         dom('div', { className: 'dwb-row' },
-          dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', htmlFor: range.id, text: '会话层不透明度' }), dom('span', { className: 'dwb-rowDesc', text: '只在会话层盖在伴工室上面时生效。调的是主区域背景，文字、输入框、菜单不会变淡。' })),
+          dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', htmlFor: range.id, text: t('settings.opacity') }), dom('span', { className: 'dwb-rowDesc', text: t('settings.opacityDesc') })),
           dom('div', { className: 'dwb-inline' }, range, opacityValue)),
         dom('div', { className: 'dwb-row' },
-          dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: '切换层快捷键' }), dom('span', { className: 'dwb-rowDesc', text: '在会话层与当前伴工室之间手动切换；在伴工室页面里也能用。' })),
+          dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: t('settings.shortcut') })),
           dom('div', { className: 'dwb-inline' }, dom('span', { className: 'dwb-kbd', text: 'Ctrl+Alt+D' })))))
 
       const backBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('settings.back') })
@@ -1095,10 +1095,8 @@ function setupRuntime(ctx) {
       reloadBtn.addEventListener('click', () => runtimeActions.reload())
       bind.backBtn = backBtn; bind.reloadBtn = reloadBtn
       wrap.appendChild(dom('div', { className: 'dwb-section' },
-        dom('h3', { className: 'dwb-sectionTitle', text: '当前伴工室 · 操作' }),
-        dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: t('settings.back') }), dom('span', { className: 'dwb-rowDesc', text: t('settings.backDesc') })), dom('div', { className: 'dwb-inline' }, backBtn)),
-        dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: t('settings.reload') })), dom('div', { className: 'dwb-inline' }, reloadBtn))))
-      wrap.appendChild(dom('p', { className: 'dwb-foot', text: '所有配置只写入当前 DSH profile 的 .dsh-coffice 文件夹：settings.json 是总则，rooms/<id>/room.json 是一个伴工室（含规则和资源），不使用浏览器 localStorage。网页登录由页面自己处理，登录态只在本次 DSH 运行期间保留。窗口最小化或隐藏时无条件暂停。' }))
+        dom('h3', { className: 'dwb-sectionTitle', text: t('settings.actions') }),
+        dom('div', { className: 'dwb-btnRow' }, backBtn, reloadBtn)))
 
       return {
         el: wrap,
@@ -1109,7 +1107,7 @@ function setupRuntime(ctx) {
           const sig = list.map((room) => room.id + '=' + roomLabel(room)).join('|')
           if (roomSelect.dataset.sig !== sig) {
             roomSelect.textContent = ''
-            if (!hasRooms) roomSelect.appendChild(dom('option', { value: '', text: '（还没有伴工室）' }))
+            if (!hasRooms) roomSelect.appendChild(dom('option', { value: '', text: t('settings.noRoomOption') }))
             for (const room of list) roomSelect.appendChild(dom('option', { value: room.id, text: roomLabel(room) }))
             roomSelect.dataset.sig = sig
           }
@@ -1124,8 +1122,7 @@ function setupRuntime(ctx) {
           bind.muteRoom.checked = prefs.muteRoom !== false; bind.muteRoom.disabled = !supported
           bind.source.disabled = !supported || !loaded || !hasRooms
           enableNote.hidden = !(supported && loaded && !hasRooms) && !workspaceError
-          enableNote.textContent = workspaceError ? ('读取伴工室配置失败：' + workspaceError + '。这里不会回退到 localStorage；请检查 profile 目录或重新导入。') : (loaded && !hasRooms ? '还没有伴工室配置。请点上方「＋ 导入伴工室」，导入一个伴工室 zip 压缩包或房间文件夹后，总开关才可以打开。' : '')
-          rootLine.textContent = workspaceRoot ? ('配置文件目录：' + workspaceRoot) : (workspaceLoading ? '正在读取伴工室配置文件…' : '')
+          enableNote.textContent = workspaceError ? t('settings.loadError', { error: workspaceError }) : (loaded && !hasRooms ? t('settings.empty') : '')
           range.disabled = !supported || !loaded
           range.value = String(prefs.sessionOpacity)
           opacityValue.textContent = Math.round(prefs.sessionOpacity * 100) + '%'
@@ -1135,27 +1132,21 @@ function setupRuntime(ctx) {
     }
 
     // --- 伴工室页：房间信息 + 五类伴工规则 + 资源 ----------------------------------------------
-    const CATEGORY_META = [
-      ['working', '干活时', '当前对话真正开始干活时触发。适合开工开演、准备环境。'],
-      ['after', '结束后', '当前这一轮干活结束（完成或出错）时触发。适合收工暂停、清理现场。'],
-    ['returnSession', '回到会话后', '伴工室从顶层退回会话层时触发。适合手动回会话后暂停播放或恢复页面状态。'],
-      ['basic', '基本规则', '总开关为开时生效，像篡改猴一样挂在伴工室页面上：每次页面加载后运行这里的脚本；命令类规则只在总开关打开时运行一次。'],
-      ['switchOn', '打开总开关时', '总开关从关到开时触发一次。适合运行脚本或常驻本机命令（例如启动一个服务）；等待你确认后才执行命令。'],
-    ]
+    const CATEGORY_META = ['working', 'after', 'returnSession', 'basic', 'switchOn']
 
     function buildRoomPane(roomId) {
       const wrap = dom('div', { className: 'dwb-roomPane' })
       const ui = { rules: [], groups: {} }
       const room = rooms.get(roomId)
-      if (!room) return { el: dom('p', { className: 'dwb-sub', text: '伴工室不存在。' }), update() {}, dispose() {} }
+      if (!room) return { el: dom('p', { className: 'dwb-sub', text: t('room.missing') }), update() {}, dispose() {} }
       const actions = dom('div', { className: 'dwb-btnRow' })
-      const editBtn = dom('button', { type: 'button', className: 'dwb-btn', text: '编辑名称和链接' })
+      const editBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('room.edit') })
       editBtn.addEventListener('click', () => openRoomEditor(room))
-      const exportBtn = dom('button', { type: 'button', className: 'dwb-btn', text: '导出 .zip' })
+      const exportBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('room.export') })
       exportBtn.addEventListener('click', () => openExportEditor(roomId))
-      const removeBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnDanger', text: '删除伴工室' })
+      const removeBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnDanger', text: t('room.delete') })
       removeBtn.addEventListener('click', () => {
-        if (!confirmAction('删除伴工室「' + roomLabel(room) + '」？它的 room.json、规则和资源文件会一并从磁盘移除，本插件为它启动的服务会被终止。')) return
+        if (!confirmAction(t('room.deleteConfirm', { name: roomLabel(room) }))) return
         const prefs = engine.getSnapshot().prefs
         const nextRooms = (prefs.userRooms || []).filter((item) => item.id !== roomId)
         const nextRules = { ...(prefs.customRules || {}) }
@@ -1168,21 +1159,35 @@ function setupRuntime(ctx) {
       actions.append(editBtn, exportBtn, removeBtn)
       wrap.appendChild(dom('div', { className: 'dwb-roomHead' },
         dom('div', null,
-          dom('h2', { className: 'dwb-roomTitle', text: roomLabel(room) }),
-          dom('p', { className: 'dwb-sub', text: roomDesc(room) || ('网页：' + room.url) })),
+          dom('h2', { className: 'dwb-roomTitle', text: roomLabel(room) })),
         actions))
-      wrap.appendChild(dom('p', { className: 'dwb-kicker', text: '用户伴工室 · rooms/' + room.id + '/room.json · 点这个标签即启用' }))
 
-      for (const [group, title, desc] of CATEGORY_META) {
+      for (const group of CATEGORY_META) {
         const section = dom('section', { className: 'dwb-ruleGroup', dataset: { group } })
+        const groupName = t('rules.' + group)
+        const helpId = 'dwb-' + variant + '-' + roomId + '-help-' + group
+        const helpText = dom('p', { className: 'dwb-ruleHelp', id: helpId, text: t('rules.help.' + group), hidden: true })
+        const helpBtn = dom('button', {
+          type: 'button', className: 'dwb-help', text: '?',
+          'aria-label': t('rules.helpButton', { name: groupName }),
+          title: t('rules.helpButton', { name: groupName }),
+          'aria-expanded': 'false', 'aria-controls': helpId,
+        })
+        helpBtn.addEventListener('click', () => {
+          const open = helpBtn.getAttribute('aria-expanded') !== 'true'
+          helpBtn.setAttribute('aria-expanded', String(open))
+          helpText.hidden = !open
+        })
         const groupSwitch = document.createElement('input')
         groupSwitch.type = 'checkbox'; groupSwitch.className = 'dwb-check'; groupSwitch.id = 'dwb-' + variant + '-' + roomId + '-group-' + group
         groupSwitch.setAttribute('role', 'switch')
         groupSwitch.addEventListener('change', () => { setActiveGroup(group, groupSwitch.checked) })
         ui.groups[group] = groupSwitch
         section.appendChild(dom('div', { className: 'dwb-groupHead' },
-          dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-groupTitle', htmlFor: groupSwitch.id, text: title }), dom('span', { className: 'dwb-rowDesc', text: desc })),
+          dom('div', { className: 'dwb-rowText' }, dom('div', { className: 'dwb-groupTitleRow' },
+            dom('label', { className: 'dwb-groupTitle', htmlFor: groupSwitch.id, text: groupName }), helpBtn)),
           dom('label', { className: 'dwb-switch' }, groupSwitch, dom('span', { className: 'dwb-slider' }))))
+        section.appendChild(helpText)
 
         for (const rule of customGroupList(engine.getSnapshot().prefs, roomId, group)) {
           const enabled = document.createElement('input')
@@ -1193,18 +1198,18 @@ function setupRuntime(ctx) {
             const list = customGroupList(prefs, roomId, group).map((item) => item.id === rule.id ? { ...item, enabled: enabled.checked } : item)
             updateCustomRules(roomId, group, list)
           })
-          const editRule = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '编辑' })
+          const editRule = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: t('common.edit') })
           editRule.addEventListener('click', () => openRuleEditor(roomId, group, rule))
-          const delBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '删除' })
+          const delBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: t('common.delete') })
           delBtn.addEventListener('click', () => {
-            if (!confirmAction('删除规则「' + rule.name + '」？')) return
+            if (!confirmAction(t('rules.deleteConfirm', { name: rule.name }))) return
             const prefs = engine.getSnapshot().prefs
             updateCustomRules(roomId, group, customGroupList(prefs, roomId, group).filter((item) => item.id !== rule.id))
           })
           const scriptInfo = rule.type === 'script' ? inspectRuleScript(rule.source) : null
-          const kind = rule.type === 'command' ? (rule.service ? '命令 · 服务' : '命令 · 一次性') : (scriptInfo.tampermonkey ? '篡改猴脚本' : '网页脚本')
+          const kind = rule.type === 'command' ? t(rule.service ? 'rules.kindCommandService' : 'rules.kindCommandOnce') : t(scriptInfo.tampermonkey ? 'rules.kindUserscript' : 'rules.kindScript')
           const preview = rule.type === 'command' ? rule.command : (scriptInfo.tampermonkey
-            ? '// ' + (scriptInfo.name || 'UserScript') + (scriptInfo.version ? ' v' + scriptInfo.version : '') + ' · @run-at ' + scriptInfo.runAt + (scriptInfo.hasPatterns ? '' : ' · 房间内全站')
+            ? '// ' + (scriptInfo.name || 'UserScript') + (scriptInfo.version ? ' v' + scriptInfo.version : '') + ' · @run-at ' + scriptInfo.runAt
             : (rule.source.split('\n').find((line) => line.trim().length > 0) || '').trim())
           section.appendChild(dom('div', { className: 'dwb-ruleCard' },
             dom('div', { className: 'dwb-ruleCardHead' },
@@ -1215,7 +1220,7 @@ function setupRuntime(ctx) {
             dom('code', { className: 'dwb-rulePreview', text: preview.slice(0, 180) })))
           ui.rules.push({ roomId, group, id: rule.id, enabled })
         }
-        const addBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-addRule', text: '＋ 在此类添加规则' })
+        const addBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-addRule', text: t('room.addRule') })
         addBtn.addEventListener('click', () => openRuleEditor(roomId, group, null))
         section.appendChild(dom('div', { className: 'dwb-btnRow' }, addBtn))
         wrap.appendChild(section)
@@ -1225,17 +1230,16 @@ function setupRuntime(ctx) {
       const resSection = dom('section', { className: 'dwb-ruleGroup' })
       resSection.appendChild(dom('div', { className: 'dwb-groupHead' },
         dom('div', { className: 'dwb-rowText' },
-          dom('div', { className: 'dwb-groupTitle', text: '资源文件（resources/）' }),
-          dom('span', { className: 'dwb-rowDesc', text: '本房间的 JS / JSON / 文本资源放在 resources/ 目录，用 // @require ./resources/文件名 引入；也可以直接 // @require https://… 引用远程链接，Host 会下载缓存到 .dsh-coffice/.cache 并内联。本地文件与 room.json 一起被导入、导出和保存。' }))))
+          dom('div', { className: 'dwb-groupTitle', text: t('room.resources') }))))
       const resources = room.resources || {}
       const keys = Object.keys(resources).sort()
-      if (keys.length === 0) resSection.appendChild(dom('p', { className: 'dwb-sub', text: '还没有资源文件。' }))
+      if (keys.length === 0) resSection.appendChild(dom('p', { className: 'dwb-sub', text: t('room.resourcesEmpty') }))
       for (const key of keys) {
-        const editRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '编辑' })
+        const editRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: t('common.edit') })
         editRes.addEventListener('click', () => openResourceEditor(roomId, key))
-        const removeRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-btnDanger', text: '删除文件' })
+        const removeRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-btnDanger', text: t('common.delete') })
         removeRes.addEventListener('click', () => {
-          if (!confirmAction('删除资源文件 ' + key + '？')) return
+          if (!confirmAction(t('room.resourceDeleteConfirm', { name: key }))) return
           const prefs = engine.getSnapshot().prefs
           const own = (prefs.userRooms || []).find((item) => item.id === roomId)
           if (!own) return
@@ -1245,14 +1249,13 @@ function setupRuntime(ctx) {
         resSection.appendChild(dom('div', { className: 'dwb-ruleCard' },
           dom('div', { className: 'dwb-ruleCardHead' },
             dom('code', { className: 'dwb-ruleName', text: key }),
-            dom('span', { className: 'dwb-pill', text: String(resources[key] || '').length + ' 字符' }),
+            dom('span', { className: 'dwb-pill', text: t('room.resourceChars', { count: String(resources[key] || '').length }) }),
             dom('span', { className: 'dwb-ruleSpacer' }), editRes, removeRes)))
       }
-      const addRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-addRule', text: '＋ 添加资源文件' })
+      const addRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-addRule', text: t('room.resourceAdd') })
       addRes.addEventListener('click', () => openResourceEditor(roomId))
       resSection.appendChild(dom('div', { className: 'dwb-btnRow' }, addRes))
       wrap.appendChild(resSection)
-      wrap.appendChild(dom('p', { className: 'dwb-foot', text: '这个伴工室完全来自 .dsh-coffice/rooms/' + roomId + '/。上面每一类规则都可以单独开关、编辑和删除；抖音也和其他伴工室一样没有特权。保存更改会写回对应文件；停止服务或删除房间时会结束本插件为规则启动的进程。' }))
 
       return {
         el: wrap,
@@ -1320,6 +1323,47 @@ function setupRuntime(ctx) {
       try { form.remove() } catch (error) {}
     }
   }
+
+  const mountedForms = new Set()
+  function remountMountedForms() {
+    for (const entry of Array.from(mountedForms)) {
+      try { entry.mount() } catch (error) { console.warn('[dsh-coffice] locale remount failed', error) }
+    }
+  }
+  function flushLocaleRemount() {
+    if (!localeRemountPending || document.querySelector('.dwb-toolOverlay')) return
+    localeRemountPending = false
+    remountMountedForms()
+  }
+  function mountSettingsForm(container, variant) {
+    const entry = { container, variant, dispose: null }
+    entry.mount = () => {
+      if (entry.dispose) { try { entry.dispose() } catch (error) {} entry.dispose = null }
+      entry.dispose = buildSettingsForm(container, variant)
+    }
+    mountedForms.add(entry)
+    entry.mount()
+    return () => {
+      mountedForms.delete(entry)
+      if (entry.dispose) { try { entry.dispose() } catch (error) {} entry.dispose = null }
+    }
+  }
+  const offLocale = ctx.locale && typeof ctx.locale.subscribe === 'function'
+    ? ctx.locale.subscribe(() => {
+      if (disposed) return
+      dialogTitle.textContent = t('panel.settings')
+      closeBtn.setAttribute('aria-label', t('dialog.close'))
+      closeBtn.setAttribute('title', t('dialog.close'))
+      if (dialogOpen) dialog.setAttribute('aria-label', t('panel.settings'))
+      // Keep an open editor (and its unsaved draft) intact, then remount once it closes.
+      if (document.querySelector('.dwb-toolOverlay')) localeRemountPending = true
+      else {
+        localeRemountPending = false
+        remountMountedForms()
+      }
+      updateChrome(engine.getSnapshot())
+    })
+    : null
 
   // --- dialog control ------------------------------------------------------------------------
   function openDialog() {
@@ -1890,13 +1934,20 @@ function setupRuntime(ctx) {
   // --- 伴工规则：网页脚本与本机命令的触发 ----------------------------------------------------
   // 规则保存在 prefs.customRules[roomId][group]。网页脚本直接注入当前伴工室；命令走 DSH
   // 同源 Host 接口 /dsh-coffice/command，并且每次都由用户明确确认后才执行。
+  function hostLanguage() {
+    try {
+      const active = ctx.locale && typeof ctx.locale.getSnapshot === 'function' ? ctx.locale.getSnapshot().active : ''
+      return /^en\b/i.test(String(active || '')) ? 'en' : 'zh-CN'
+    } catch (error) { return 'zh-CN' }
+  }
+
   function hostRequest(path, payload) {
     try {
       if (typeof fetch !== 'function') return Promise.resolve(null)
       return Promise.resolve(fetch('/dsh-coffice' + path, {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Accept-Language': hostLanguage() },
         body: JSON.stringify(payload || {}),
       })).then((response) => (response && typeof response.json === 'function' ? response.json() : null)).catch(() => null)
     } catch (error) { return Promise.resolve(null) }
@@ -2052,9 +2103,8 @@ function setupRuntime(ctx) {
 
   function startCommandRule(roomId, rule) {
     if (!supported || typeof window === 'undefined' || typeof window.confirm !== 'function') return
-    const mode = rule.service === true ? '常驻服务：总开关关闭、规则停用或插件卸载时，本插件会终止它。' : '一次性命令。'
-    const message = '伴工规则「' + rule.name + '」请求运行本机命令\n（' + mode + '）\n\n' + rule.command
-      + '\n\n这条命令将以你的 Windows 账户权限运行。请只允许你信任的命令。\n选择“确定”立即执行；选择“取消”则不执行。'
+    const mode = t(rule.service === true ? 'ruleConfirm.modeService' : 'ruleConfirm.modeOnce')
+    const message = t('ruleConfirm.message', { name: rule.name, mode, command: rule.command })
     let approved = false
     try { approved = window.confirm(message) === true } catch (error) { approved = false }
     if (!approved) return
@@ -2222,6 +2272,7 @@ function setupRuntime(ctx) {
     try { stopHost() } catch (error) {}
     clearPlaybackTimer()
     try { closeDialog() } catch (error) {}
+    if (offLocale) { try { offLocale() } catch (error) {} }
     if (offStatus) { try { offStatus() } catch (error) {} offStatus = null }
     if (statusPoll !== null) { try { win.clearInterval(statusPoll) } catch (error) {} statusPoll = null }
     if (win && typeof win.removeEventListener === 'function') { try { win.removeEventListener('keydown', onKeyDown, true) } catch (error) {} }

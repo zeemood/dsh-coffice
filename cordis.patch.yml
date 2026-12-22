@@ -1,0 +1,5 @@
+# dsh-work-backdrop bundle patch.
+# Client-only plugin: the host half is an empty apply(), all behavior lives in the Web client module.
+- insert:
+    - id: dsh-work-backdrop
+      name: dsh-work-backdrop

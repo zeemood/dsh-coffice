@@ -1,0 +1,54 @@
+{
+  "name": "dsh-work-backdrop",
+  "version": "0.1.0",
+  "description": "上班来一趟我的伴工室——DSH 一心多用插件：Agent 干活时把抖音网页（推荐/关注，可手动切换）作为窗口背景视频自动播放，完成或需要你处理时自动退回半透明会话层并暂停。仅 DSH 桌面端。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs && node --check lib/client.js && node --check lib/index.js",
+    "test": "node build.mjs && node test/logic.test.mjs"
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "lib",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "douyin",
+    "webview",
+    "pomodoro"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-session-status"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": "^0.3.0-rc.2"
+  }
+}

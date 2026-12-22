@@ -1,0 +1,9 @@
+{
+  "format": "dsh-coffice.settings.v1",
+  "enabled": false,
+  "autoSwitch": true,
+  "dnd": false,
+  "sessionOpacity": 0.85,
+  "source": "douyin",
+  "loginSlot": ""
+}

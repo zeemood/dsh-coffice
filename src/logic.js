@@ -1,15 +1,30 @@
-// Pure logic for dsh-work-backdrop: preferences, validation, phase folding and the layer/playback state machine.
+// Pure logic for dsh-coffice: preferences, validation, rule bundles, phase folding and the layer/playback state machine.
 // No DOM and no timers except those injected by the caller, so every branch can be unit-tested in Node.
 
-export const PLUGIN_ID = 'dsh-work-backdrop'
-export const PREFS_KEY = 'dsh-work-backdrop.prefs.v1'
-export const WORKSPACE_KEY = 'dsh-work-backdrop'
-export const LOGIN_SLOT_KEY = 'dsh-work-backdrop.login-slot.v1'
+export const PLUGIN_ID = 'dsh-coffice'
+export const PREFS_KEY = 'dsh-coffice.prefs.v1'
+export const LEGACY_PREFS_KEY = 'dsh-work-backdrop.prefs.v1'
+export const WORKSPACE_KEY = 'dsh-coffice'
+export const LEGACY_WORKSPACE_KEY = 'dsh-work-backdrop'
+export const LOGIN_SLOT_KEY = 'dsh-coffice.login-slot.v1'
+export const LEGACY_LOGIN_SLOT_KEY = 'dsh-work-backdrop.login-slot.v1'
 export const ROOM_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
 export const USERSCRIPT_SOURCE_MAX = 120000
 export const USERSCRIPT_MAX_COUNT = 30
 export const ROOM_RULES_MAX_ROOMS = 24
 export const ROOM_RULES_MAX_FIELDS = 32
+export const RULE_SOURCE_MAX = 60000
+export const COMMAND_MAX_LENGTH = 2000
+export const MAX_CUSTOM_RULES_PER_GROUP = 24
+export const MAX_PACKS = 16
+export const RESOURCE_MAX_FILES = 32
+export const RESOURCE_MAX_FILE = 65536
+export const RESOURCE_MAX_TOTAL = 262144
+export const RULE_GROUPS = Object.freeze(['working', 'after', 'returnSession', 'basic', 'switchOn'])
+export const DEFAULT_RULE_GROUPS = Object.freeze({ working: true, after: true, returnSession: true, basic: true, switchOn: true })
+// Every room, including the bundled Douyin example, is an ordinary user room loaded from disk.
+// There are no reserved ids or built-in rooms in the new design.
+export const RESERVED_ROOM_IDS = Object.freeze([])
 
 /** A login slot selects an independent in-memory browser partition (DSH workspace identity). */
 export function normalizeLoginSlot(raw) {
@@ -29,18 +44,23 @@ export const OPACITY_MIN = 0.30
 export const OPACITY_MAX = 1
 
 export const DEFAULT_PREFS = Object.freeze({
-  enabled: true,
+  enabled: false,
   autoSwitch: true,
   autoPlay: true,
   autoPauseOnDone: true,
   sessionOpacity: 0.85,
-  source: 'douyin',
+  source: '',
   customUrl: '',
   autoMute: false,
   dnd: false,
   keepPlayingInSession: false,
   roomRules: {},
   userscripts: [],
+  ruleGroups: { ...DEFAULT_RULE_GROUPS },
+  userRooms: [],
+  roomPacks: [],
+  customRules: {},
+  loginSlot: '',
 })
 
 const BOOLEAN_KEYS = ['enabled', 'autoSwitch', 'autoPlay', 'autoPauseOnDone', 'autoMute', 'dnd', 'keepPlayingInSession']
@@ -60,7 +80,330 @@ export function normalizePrefs(raw) {
   if (typeof raw.customUrl === 'string') out.customUrl = raw.customUrl.trim().slice(0, 2048)
   out.roomRules = normalizeRoomRules(raw.roomRules)
   out.userscripts = normalizeUserscripts(raw.userscripts)
+  out.ruleGroups = normalizeRuleGroups(raw.ruleGroups)
+  out.userRooms = normalizeUserRooms(raw.userRooms)
+  out.roomPacks = normalizeRoomPacks(raw.roomPacks)
+  out.customRules = normalizeCustomRules(raw.customRules)
+  out.loginSlot = normalizeLoginSlot(raw.loginSlot)
+  if (out.userRooms.length === 0) {
+    out.enabled = false
+    out.source = ''
+  } else if (!out.userRooms.some((room) => room.id === out.source)) {
+    out.source = out.userRooms[0].id
+  }
   return out
+}
+
+/** Per-category master switches. Missing or malformed values are on (backwards compatible). */
+export function normalizeRuleGroups(raw) {
+  const out = { ...DEFAULT_RULE_GROUPS }
+  if (!raw || typeof raw !== 'object') return out
+  for (const group of RULE_GROUPS) if (typeof raw[group] === 'boolean') out[group] = raw[group]
+  return out
+}
+
+export function ruleGroupEnabled(prefs, group) {
+  return Boolean(prefs && prefs.ruleGroups && prefs.ruleGroups[group] === true)
+}
+
+function plainText(value, max) {
+  return typeof value === 'string' ? value.trim().slice(0, max) : ''
+}
+
+function validRoomId(value) {
+  return typeof value === 'string' && ROOM_ID_RE.test(value)
+}
+
+/** Normalize a relative resource file key. Only files below `resources/` are allowed. */
+export function normalizeResourcePath(raw) {
+  if (typeof raw !== 'string') return ''
+  let value = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!value.startsWith('resources/')) return ''
+  if (value.length > 160) return ''
+  const parts = value.split('/')
+  if (parts.length < 2 || parts.some((part) => part === '' || part === '.' || part === '..')) return ''
+  if (!parts.every((part) => /^[A-Za-z0-9._-]+$/.test(part))) return ''
+  return value
+}
+
+/** Resource files shipped with a room. Keys are relative to the room directory. */
+export function normalizeResources(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  let count = 0
+  let total = 0
+  for (const [key, value] of Object.entries(raw)) {
+    if (count >= RESOURCE_MAX_FILES) break
+    const path = normalizeResourcePath(key)
+    if (!path || typeof value !== 'string' || value.length > RESOURCE_MAX_FILE) continue
+    if (total + value.length > RESOURCE_MAX_TOTAL) break
+    out[path] = value
+    count += 1
+    total += value.length
+  }
+  return out
+}
+
+/** Extract `// @require ./resources/foo.js` references from a rule source. */
+export function parseRuleRequires(source) {
+  if (typeof source !== 'string') return []
+  const out = []
+  const seen = new Set()
+  for (const line of source.split(/\r?\n/)) {
+    const m = /^\s*\/\/\s*@require\s+(.+?)\s*$/.exec(line)
+    if (!m) continue
+    const ref = m[1].replace(/^['"]|['"]$/g, '').trim()
+    if (!ref || seen.has(ref)) continue
+    seen.add(ref)
+    out.push(ref)
+  }
+  return out
+}
+
+/**
+ * Resolve @require lines against a room's resources. Each dependency is prepended once.
+ * Local relative paths live under resources/; http(s) URLs are looked up by exact URL in
+ * `remoteResources` (the Host downloads and caches them so the guest never needs network/CORS).
+ * @returns {{ok: true, code: string, requires: string[]} | {ok: false, error: string, requires: string[]}}
+ */
+export function resolveRuleResources(source, resources, remoteResources) {
+  const refs = parseRuleRequires(source)
+  const map = resources && typeof resources === 'object' ? resources : {}
+  const remote = remoteResources && typeof remoteResources === 'object' ? remoteResources : {}
+  const chunks = []
+  const seen = new Set()
+  for (const ref of refs) {
+    let candidate = ref.replace(/\\/g, '/')
+    if (/^https?:\/\//i.test(candidate)) {
+      const content = remote[ref]
+      if (typeof content !== 'string') return { ok: false, error: 'require-remote-missing:' + ref, requires: refs }
+      if (!seen.has(ref)) {
+        seen.add(ref)
+        chunks.push('/* @require ' + ref.replace(/\*\//g, '* /') + ' */\n' + content)
+      }
+      continue
+    }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate) || candidate.startsWith('//')) return { ok: false, error: 'require-url', requires: refs }
+    candidate = candidate.replace(/^\.\//, '')
+    const key = normalizeResourcePath(candidate)
+    if (!key) return { ok: false, error: 'require-path', requires: refs }
+    const content = map[key]
+    if (typeof content !== 'string') return { ok: false, error: 'require-missing:' + key, requires: refs }
+    if (!seen.has(key)) {
+      seen.add(key)
+      chunks.push('/* @require ' + key + ' */\n' + content)
+    }
+  }
+  return { ok: true, code: chunks.length ? chunks.join('\n;\n') + '\n;\n' + source : source, requires: refs }
+}
+
+/** User rooms. They are ordinary registry entries, stored one per directory in the profile. */
+export function normalizeUserRooms(raw) {
+  const out = []
+  if (!Array.isArray(raw)) return out
+  const seen = new Set()
+  for (const item of raw) {
+    if (out.length >= 24) break
+    if (!item || typeof item !== 'object') continue
+    if (!validRoomId(item.id) || seen.has(item.id)) continue
+    const checked = validateCustomUrl(typeof item.url === 'string' ? item.url : '')
+    if (!checked.ok) continue
+    let label = plainText(item.label, 40)
+    if (!label) label = new URL(checked.url).hostname.replace(/^www\./, '').slice(0, 40)
+    seen.add(item.id)
+    out.push({
+      id: item.id, label, url: checked.url, desc: plainText(item.desc, 200),
+      login: item.login === true,
+      ruleGroups: normalizeRuleGroups(item.ruleGroups),
+      resources: normalizeResources(item.resources),
+    })
+  }
+  return out
+}
+
+/** One rule authored by a user or imported from a room package. */
+export function normalizeCustomRule(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  if (typeof raw.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(raw.id)) return null
+  const type = raw.type === 'command' ? 'command' : 'script'
+  const rule = {
+    id: raw.id,
+    type,
+    name: plainText(raw.name, 80) || (type === 'command' ? '未命名命令' : '未命名脚本'),
+    enabled: raw.enabled !== false,
+    source: '',
+    command: '',
+    service: raw.service === true,
+  }
+  if (type === 'command') {
+    rule.command = plainText(raw.command, COMMAND_MAX_LENGTH)
+    rule.service = raw.service === true
+    if (!rule.command || /[\u0000\r\n]/.test(rule.command)) return null
+  } else {
+    rule.source = typeof raw.source === 'string' ? raw.source.slice(0, RULE_SOURCE_MAX) : ''
+  }
+  return rule
+}
+
+/** Rules are stored per room, grouped into the four lifecycle categories. */
+export function normalizeCustomRules(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  let roomsCount = 0
+  for (const roomId of Object.keys(raw)) {
+    if (roomsCount >= ROOM_RULES_MAX_ROOMS) break
+    if (!validRoomId(roomId)) continue
+    const source = raw[roomId]
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue
+    const groups = {}
+    let hasRules = false
+    for (const group of RULE_GROUPS) {
+      const list = []
+      const seen = new Set()
+      const input = Array.isArray(source[group]) ? source[group] : []
+      for (const item of input) {
+        if (list.length >= MAX_CUSTOM_RULES_PER_GROUP) break
+        const rule = normalizeCustomRule(item)
+        if (!rule || seen.has(rule.id)) continue
+        seen.add(rule.id)
+        list.push(rule)
+      }
+      groups[group] = list
+      if (list.length > 0) hasRules = true
+    }
+    if (hasRules) { out[roomId] = groups; roomsCount += 1 }
+  }
+  return out
+}
+
+function packMeta(raw) {
+  const id = raw.id
+  return { id, name: plainText(raw.name, 60) || id, version: plainText(raw.version, 24), author: plainText(raw.author, 60), description: plainText(raw.description, 400) }
+}
+
+/** Metadata for an installed room package (rules live in prefs.customRules after installation). */
+export function normalizeRoomPackMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  if (!validRoomId(raw.id) || RESERVED_ROOM_IDS.includes(raw.id)) return null
+  const roomRaw = raw.room && typeof raw.room === 'object' ? raw.room : raw
+  const room = normalizeUserRooms([{ ...roomRaw, id: raw.id }])[0]
+  if (!room) return null
+  return { ...packMeta(raw), room }
+}
+
+export function normalizeRoomPacks(raw) {
+  const out = []
+  if (!Array.isArray(raw)) return out
+  const seen = new Set()
+  for (const item of raw) {
+    if (out.length >= MAX_PACKS) break
+    const meta = normalizeRoomPackMeta(item)
+    if (!meta || seen.has(meta.id)) continue
+    seen.add(meta.id)
+    out.push(meta)
+  }
+  return out
+}
+
+/**
+ * Parse an importable room/plugin bundle. Rules in all four categories are validated but only
+ * stored in prefs.customRules when the package is installed by the client.
+ */
+export function parseRoomPack(input) {
+  let raw = input
+  if (typeof input === 'string') {
+    try { raw = JSON.parse(input) } catch (error) { return { ok: false, error: 'json' } }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, error: 'invalid' }
+  if (raw.format !== undefined && raw.format !== 'dsh-coffice.room.v1') return { ok: false, error: 'format' }
+  const roomRaw = raw.room && typeof raw.room === 'object' ? raw.room : { id: raw.id, label: raw.name, url: raw.url, desc: raw.description }
+  const id = roomRaw.id || raw.id
+  if (!validRoomId(id)) return { ok: false, error: 'id' }
+  if (RESERVED_ROOM_IDS.includes(id)) return { ok: false, error: 'reserved' }
+  const room = normalizeUserRooms([{ ...roomRaw, id }])[0]
+  if (!room) return { ok: false, error: 'url' }
+  const rules = normalizeCustomRules({ [id]: raw.rules && typeof raw.rules === 'object' ? raw.rules : {} })[id] || { working: [], after: [], returnSession: [], basic: [] }
+  const meta = packMeta({ ...raw, id })
+  return { ok: true, pack: { ...meta, room, rules } }
+}
+
+/** Build an exportable/shareable package from the current preferences of one room. */
+export function exportRoomPack(prefs, roomId) {
+  const pref = normalizePrefs(prefs)
+  const room = pref.userRooms.find((item) => item.id === roomId) || (pref.roomPacks.find((item) => item.id === roomId) || {}).room
+  if (!room) return null
+  const meta = pref.roomPacks.find((item) => item.id === roomId) || { id: room.id, name: room.label, version: '1.0.0' }
+  return {
+    format: 'dsh-coffice.room.v1',
+    id: room.id, name: meta.name || room.label, version: meta.version || '1.0.0', author: meta.author || '',
+    description: meta.description || room.desc || '', room,
+    rules: pref.customRules[roomId] || { working: [], after: [], returnSession: [], basic: [] },
+  }
+}
+
+/**
+ * Split normalized preferences into the on-disk shape: settings.json + one object per
+ * rooms/<id>/room.json directory. Resources stay in each room's `resources` map.
+ */
+export function workspaceToStored(prefs) {
+  const p = normalizePrefs(prefs)
+  const rooms = p.userRooms.map((room) => ({
+    format: 'dsh-coffice.room.v2',
+    id: room.id, label: room.label, desc: room.desc, url: room.url,
+    login: room.login === true,
+    ruleGroups: normalizeRuleGroups(room.ruleGroups),
+    rules: p.customRules[room.id] || { working: [], after: [], returnSession: [], basic: [] },
+    resources: normalizeResources(room.resources),
+  }))
+  const ids = new Set(rooms.map((room) => room.id))
+  const source = ids.has(p.source) ? p.source : (rooms[0] ? rooms[0].id : '')
+  return {
+    settings: {
+      format: 'dsh-coffice.settings.v1',
+      enabled: p.enabled === true && rooms.length > 0,
+      autoSwitch: p.autoSwitch !== false,
+      dnd: p.dnd === true,
+      sessionOpacity: p.sessionOpacity,
+      source,
+      loginSlot: normalizeLoginSlot(p.loginSlot),
+    },
+    rooms,
+  }
+}
+
+/**
+ * Build complete runtime preferences from the host's { settings, rooms } read.
+ * The active room's ruleGroups become the live per-category switches; all rules remain
+ * ordinary customRules. With no rooms the total switch is always forced off.
+ */
+export function workspaceFromStored(data) {
+  const raw = data && typeof data === 'object' ? data : {}
+  const rawSettings = raw.settings && typeof raw.settings === 'object' ? raw.settings : {}
+  const list = Array.isArray(raw.rooms) ? raw.rooms : []
+  const rooms = []
+  const customRules = {}
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || !validRoomId(item.id)) continue
+    if (rooms.some((room) => room.id === item.id)) continue
+    const room = { id: item.id, label: item.label, url: item.url, desc: item.desc, login: item.login === true, ruleGroups: normalizeRuleGroups(item.ruleGroups), resources: normalizeResources(item.resources) }
+    rooms.push(room)
+    customRules[item.id] = item.rules && typeof item.rules === 'object' ? item.rules : (item.customRules && typeof item.customRules === 'object' ? item.customRules : {})
+  }
+  const normalizedRooms = normalizeUserRooms(rooms)
+  const ids = new Set(normalizedRooms.map((room) => room.id))
+  let source = typeof rawSettings.source === 'string' && ids.has(rawSettings.source) ? rawSettings.source : (normalizedRooms[0] ? normalizedRooms[0].id : 'douyin')
+  const active = normalizedRooms.find((room) => room.id === source)
+  const prefs = normalizePrefs({
+    ...rawSettings,
+    source,
+    enabled: normalizedRooms.length > 0 && rawSettings.enabled === true,
+    ruleGroups: active ? active.ruleGroups : normalizeRuleGroups(rawSettings.ruleGroups),
+    userRooms: normalizedRooms,
+    customRules,
+    roomPacks: [],
+    userscripts: [],
+  })
+  return prefs
 }
 
 /** Keep only plain, bounded values keyed by a room id (per-room rule values). */
@@ -137,12 +480,10 @@ export function validateCustomUrl(raw) {
 
 /** Effective URL the guest should load, or null when a custom link is invalid (keep the previous page). */
 export function resolveUrl(prefs) {
-  if (prefs.source === 'custom') {
-    const v = validateCustomUrl(prefs.customUrl)
-    return v.ok ? v.url : null
-  }
-  if (prefs.source === 'douyin') return DOUYIN_URL
-  return null
+  // Every room, including the example Douyin room, comes from the profile's .dsh-coffice
+  // workspace; there are no hard-coded rooms to fall back to.
+  if (!prefs || !Array.isArray(prefs.userRooms)) return null
+  return prefs.userRooms.find((room) => room.id === prefs.source) ? prefs.userRooms.find((room) => room.id === prefs.source).url : null
 }
 
 /** Match the layer-toggle shortcut (Ctrl+Alt+D) on a host KeyboardEvent-like object. */
@@ -179,19 +520,19 @@ export function decide(input) {
       // Manual "go to video layer": always plays, regardless of autoPlay.
       return { position: 'video', intent: 'play', muted: Boolean(prefs.autoMute), mode: 'manual-play' }
     }
-    const play = Boolean(prefs.autoPlay)
+    const play = Boolean(prefs.autoPlay) && ruleGroupEnabled(prefs, 'working')
     return { position: 'video', intent: play ? 'play' : 'none', muted: play ? Boolean(prefs.autoMute) : null, mode: 'auto-play' }
   }
   // Session layer on top, video layer below.
   // A manual "back to session" during an active run may leave the video playing underneath
   // when the user opts in. Waiting, done, error, idle and a hidden window still pause.
   const manualContinue = pins === 'session' && phase === 'running'
-    && prefs.keepPlayingInSession === true
+    && prefs.keepPlayingInSession === true && ruleGroupEnabled(prefs, 'returnSession')
   if (manualContinue) return { position: 'session', intent: 'play', muted: Boolean(prefs.autoMute), mode: 'session-play' }
   // "Auto pause when done" owns the completion moment, whether the session layer is on top
   // because automation returned it or because the user manually switched back to it.
   const afterglow = prefs.autoSwitch === true && prefs.dnd !== true
-    && phase === 'done' && prefs.autoPauseOnDone === false
+    && phase === 'done' && !(prefs.autoPauseOnDone === true && ruleGroupEnabled(prefs, 'after'))
   if (afterglow) return { position: 'session', intent: 'play', muted: true, mode: 'afterglow' }
   return { position: 'session', intent: 'pause', muted: null, mode: 'below-paused' }
 }
@@ -199,7 +540,8 @@ export function decide(input) {
 /** Load preferences from a localStorage-like object, tolerating absence and corrupt data. */
 export function loadPrefs(storage) {
   try {
-    const raw = storage && typeof storage.getItem === 'function' ? storage.getItem(PREFS_KEY) : null
+    let raw = storage && typeof storage.getItem === 'function' ? storage.getItem(PREFS_KEY) : null
+    if (!raw && storage && typeof storage.getItem === 'function') raw = storage.getItem(LEGACY_PREFS_KEY)
     if (!raw) return normalizePrefs({})
     return normalizePrefs(JSON.parse(raw))
   } catch (error) {
@@ -228,6 +570,9 @@ export function createEngine(options = {}) {
 
   let prefs = normalizePrefs(options.prefs)
   let visible = options.visible !== false
+  const ruleDriven = options.ruleDriven === true
+  let ruleIntent = 'pause'
+  let ruleMuted = null
   let sessionId
   let phase = 'idle'
   let sawRunning = false
@@ -281,6 +626,21 @@ export function createEngine(options = {}) {
   function buildSnapshot() {
     const committed = currentPosition()
     const decision = decide({ prefs, phase, pins, position: committed, visible })
+    let mode = decision.mode
+    let intent = decision.intent
+    let muted = decision.muted
+    if (ruleDriven) {
+      if (!prefs.enabled) {
+        mode = 'off'; intent = 'pause'; muted = null
+      } else if (!visible) {
+        mode = 'hidden'; intent = 'pause'; muted = null
+      } else if (decision.mode !== 'manual-play') {
+        const play = ruleIntent === 'play'
+        intent = play ? 'play' : 'pause'
+        muted = play ? (ruleMuted === null ? Boolean(prefs.autoMute) : ruleMuted) : null
+        mode = play ? (decision.position === 'video' ? 'auto-play' : 'session-play') : 'below-paused'
+      }
+    }
     return Object.freeze({
       prefs,
       phase,
@@ -288,9 +648,9 @@ export function createEngine(options = {}) {
       pins,
       visible,
       position: decision.position,
-      intent: decision.intent,
-      muted: decision.muted,
-      mode: decision.mode,
+      intent,
+      muted,
+      mode,
       url: resolveRoomUrl(prefs),
       health: Object.freeze({ ...health }),
       enabled: prefs.enabled,
@@ -317,6 +677,8 @@ export function createEngine(options = {}) {
         const isNewInterval = phase === 'idle' || phase === 'done' || phase === 'error'
         phase = 'running'
         sawRunning = true
+        ruleIntent = 'pause'
+        ruleMuted = null
         if (isNewInterval && pins === 'session') {
           pins = null
           autoPosition = 'session'
@@ -356,6 +718,10 @@ export function createEngine(options = {}) {
   function setPrefs(patch) {
     const prev = prefs
     prefs = normalizePrefs({ ...prefs, ...(patch || {}) })
+    if (prev.source !== prefs.source || prev.enabled !== prefs.enabled) {
+      ruleIntent = 'pause'
+      ruleMuted = null
+    }
     if (prev.enabled !== prefs.enabled) {
       cancelTimer()
       if (!prefs.enabled) {
@@ -372,11 +738,13 @@ export function createEngine(options = {}) {
 
   /** Manual layer toggle: takes over immediately and sets the matching pin. */
   function command(type) {
-    if (type !== 'toggle' && type !== 'show' && type !== 'hide') return
     if (!prefs.enabled) return
     const pos = currentPosition()
     cancelTimer()
-    const target = type === 'toggle' ? (pos === 'video' ? 'session' : 'video') : type
+    const target = type === 'toggle'
+      ? (pos === 'video' ? 'session' : 'video')
+      : type === 'show' ? 'video' : type === 'hide' ? 'session' : null
+    if (target === null) return
     if (target === 'video') {
       pins = 'video'
     } else {
@@ -403,6 +771,17 @@ export function createEngine(options = {}) {
     publish()
   }
 
+  /** Rule scripts decide whether the guest plays or pauses (Tampermonkey-like behavior). */
+  function setRulePlayback(intent, muted) {
+    if (!ruleDriven || (intent !== 'play' && intent !== 'pause')) return false
+    const nextMuted = intent === 'play' && typeof muted === 'boolean' ? muted : null
+    if (ruleIntent === intent && ruleMuted === nextMuted) return false
+    ruleIntent = intent
+    ruleMuted = nextMuted
+    recompute()
+    return true
+  }
+
   function dispose() {
     cancelTimer()
     listeners.clear()
@@ -420,5 +799,5 @@ export function createEngine(options = {}) {
 
   recompute()
 
-  return { getSnapshot, subscribe, observe, setSession, setPrefs, command, setVisible, setHealth, dispose }
+  return { getSnapshot, subscribe, observe, setSession, setPrefs, command, setVisible, setHealth, setRulePlayback, dispose }
 }

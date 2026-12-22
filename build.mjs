@@ -1,4 +1,4 @@
-// Build script for dsh-work-backdrop.
+// Build script for dsh-coffice (formerly dsh-work-backdrop).
 // The DSH Web Client loads plugin bundles through window.__ModuleLoader__.load with a CJS-style
 // factory. We keep the sources as plain ESM-ish files for unit tests and inline them here into
 // one browser script, exactly like the reference dsh-workdouyin plugin does.
@@ -7,7 +7,10 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(fileURLToPath(import.meta.url))
-const PLUGIN_ID = 'dsh-work-backdrop'
+// DSH asks the module loader for the plugin under the key recorded in the profile.
+// The desktop profile now links this package as `dsh-coffice`, so the loader id is
+// the package name (the runtime keys `dsh-work-backdrop:*` below are legacy data keys).
+const PLUGIN_ID = 'dsh-coffice'
 const SOURCES = ['logic.js', 'i18n.js', 'scripts.js', 'rooms.js', 'userscripts.js', 'styles.js', 'client.js']
 // Live verification only (see src/probe.js): `DWB_PROBE_URL=http://127.0.0.1:62799 node build.mjs`.
 const PROBE_URL = String(process.env.DWB_PROBE_URL || '').trim()
@@ -58,17 +61,7 @@ const bundle = [
 mkdirSync(join(root, 'lib'), { recursive: true })
 writeFileSync(join(root, 'lib', 'client.js'), bundle, 'utf8')
 
-const host = [
-  '/**',
-  ' * Host half of dsh-work-backdrop.',
-  ' *',
-  ' * Deliberately client-only: the non-session video layer lives in the DSH Desktop renderer and uses',
-  ' * the public Desktop browser bridge (dshDesktop.browser) for its sandboxed <webview>.',
-  ' * This host entry registers nothing, starts no server, and stores no cookies or credentials.',
-  ' */',
-  'export function apply() {}',
-  '',
-].join('\n')
+const host = read('host.js')
 writeFileSync(join(root, 'lib', 'index.js'), host, 'utf8')
 
 const sizeKb = (Buffer.byteLength(bundle) / 1024).toFixed(1)

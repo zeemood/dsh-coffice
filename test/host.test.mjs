@@ -1,0 +1,174 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { Readable } from 'node:stream'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { apply, validateRemoteResourceUrl } from '../src/host.js'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const SEED = path.resolve(HERE, '..', 'seed')
+const PREFIX = '/dsh-coffice'
+
+function mount(t, profileDir, extra = {}) {
+  const root = profileDir || fs.mkdtempSync(path.join(os.tmpdir(), 'coffice-host-'))
+  if (!profileDir) t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  let handler = null
+  const ctx = {
+    inject(names, callback) {
+      if (!names.includes('webServer')) return
+      callback({
+        effect(run) { run() },
+        webServer: { register(entry) { handler = entry.handler; return () => {} } },
+      })
+    },
+  }
+  apply(ctx, { profileDir: root, seedDir: SEED, ...extra })
+  assert.equal(typeof handler, 'function')
+  async function request(method, pathname, body, contentType = 'application/json') {
+    const payload = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+    const req = Readable.from(payload)
+    req.method = method
+    req.url = pathname
+    req.headers = {}
+    if (contentType) req.headers['content-type'] = contentType
+    const res = {
+      status: 0, text: '',
+      writeHead(status) { this.status = status },
+      end(text) { this.text = text ?? '' },
+    }
+    await handler(req, res)
+    let json = null
+    try { json = JSON.parse(res.text) } catch (error) { /* leave null */ }
+    return { status: res.status, body: json, text: res.text }
+  }
+  return { root, stateDir: path.join(root, '.dsh-coffice'), request }
+}
+
+test('first GET /state copies the seed exactly once and creates profile .dsh-coffice', async (t) => {
+  const h = mount(t)
+  const first = await h.request('GET', PREFIX + '/state')
+  assert.equal(first.status, 200)
+  assert.equal(first.body.ok, true)
+  assert.equal(first.body.settings.enabled, false)
+  assert.equal(first.body.rooms.length, 1)
+  assert.equal(first.body.rooms[0].id, 'douyin')
+  assert.ok(first.body.rooms[0].rules.working[0].source.includes('startDouyinPlayback'))
+  assert.ok(first.body.rooms[0].resources['resources/douyin-actions.js'].includes('function startDouyinPlayback'))
+  const settingsFile = path.join(h.stateDir, 'settings.json')
+  const roomFile = path.join(h.stateDir, 'rooms', 'douyin', 'room.json')
+  const resourceFile = path.join(h.stateDir, 'rooms', 'douyin', 'resources', 'douyin-actions.js')
+  assert.ok(fs.existsSync(settingsFile) && fs.existsSync(roomFile) && fs.existsSync(resourceFile))
+  const rawSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'))
+  assert.equal(rawSettings.format, 'dsh-coffice.settings.v1')
+  assert.equal('userRooms' in rawSettings, false)
+  // Editing the seeded files is normal: a later read returns the edited data, not the seed.
+  const edited = first.body
+  edited.rooms[0].label = '我的抖音'
+  edited.settings.enabled = true
+  const saved = await h.request('POST', PREFIX + '/state', edited)
+  assert.equal(saved.status, 200)
+  assert.equal(saved.body.ok, true)
+  const again = await h.request('GET', PREFIX + '/state')
+  assert.equal(again.body.rooms[0].label, '我的抖音')
+  assert.equal(again.body.settings.enabled, true)
+  assert.equal(JSON.parse(fs.readFileSync(roomFile, 'utf8')).label, '我的抖音')
+})
+
+test('mutating endpoints require JSON content-type; state survives a host re-apply', async (t) => {
+  const h = mount(t)
+  const state = (await h.request('GET', PREFIX + '/state')).body
+  const forbidden = await h.request('POST', PREFIX + '/state', state, 'text/plain')
+  assert.equal(forbidden.status, 403)
+  assert.equal(forbidden.body.ok, false)
+  const badMethod = await h.request('PUT', PREFIX + '/state', state)
+  assert.equal(badMethod.status, 405)
+  state.settings.enabled = true
+  state.settings.sessionOpacity = 0.61
+  const saved = await h.request('POST', PREFIX + '/state', state)
+  assert.equal(saved.status, 200)
+  const settings = JSON.parse(fs.readFileSync(path.join(h.stateDir, 'settings.json'), 'utf8'))
+  assert.equal(settings.enabled, true)
+  assert.equal(settings.sessionOpacity, 0.61)
+  // Simulate DSH hot reload: same profile, a fresh registration.
+  const h2 = mount(t, h.root)
+  const reread = await h2.request('GET', PREFIX + '/state')
+  assert.equal(reread.body.settings.sessionOpacity, 0.61)
+  assert.equal(reread.body.rooms[0].id, 'douyin')
+})
+
+test('room export and import are ZIP archives containing room.json plus resource files', async (t) => {
+  const h = mount(t)
+  const state = (await h.request('GET', PREFIX + '/state')).body
+  const room = { ...state.rooms[0], id: 'lunch', label: '午休', rules: { ...state.rooms[0].rules } }
+  const exported = await h.request('POST', PREFIX + '/room/export', { id: 'lunch', room })
+  assert.equal(exported.status, 200)
+  assert.equal(exported.body.ok, true)
+  assert.ok(exported.body.filename.endsWith('.zip'))
+  const bytes = Buffer.from(exported.body.archive, 'base64')
+  assert.equal(bytes[0], 0x50)
+  assert.equal(bytes[1], 0x4b, 'zip magic')
+  const imported = await h.request('POST', PREFIX + '/room/import', { archive: exported.body.archive })
+  assert.equal(imported.status, 200)
+  assert.equal(imported.body.ok, true)
+  assert.equal(imported.body.room.id, 'lunch')
+  assert.equal(imported.body.room.label, '午休')
+  assert.equal(imported.body.room.rules.working[0].id, 'douyin-autoPlay')
+  assert.ok(imported.body.room.resources['resources/douyin-actions.js'].includes('startDouyinPlayback'))
+  const bad = await h.request('POST', PREFIX + '/room/import', { archive: 'not-base64!!!' })
+  assert.equal(bad.status, 400)
+  assert.equal(bad.body.ok, false)
+})
+
+test('command endpoint validates input and stop-all clears tracked tasks', async (t) => {
+  const h = mount(t)
+  const bad = await h.request('POST', PREFIX + '/command', { id: 'x', command: 'echo hi\necho second' })
+  assert.equal(bad.status, 400)
+  const started = await h.request('POST', PREFIX + '/command', { id: 'test:wait', command: 'node -e "setTimeout(() => {}, 3000)"', service: false })
+  assert.equal(started.status, 200)
+  assert.equal(started.body.ok, true)
+  const status = await h.request('GET', PREFIX + '/status')
+  assert.equal(status.status, 200)
+  assert.ok(status.body.tasks.some((task) => task.id === 'test:wait'))
+  const stopped = await h.request('POST', PREFIX + '/stop-all', {})
+  assert.equal(stopped.status, 200)
+  let live = []
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    live = (await h.request('GET', PREFIX + '/status')).body.tasks.filter((task) => task.running)
+    if (live.length === 0) break
+  }
+  assert.deepEqual(live, [], 'stop-all terminates every task it started')
+})
+
+test('remote @require resources are fetched by the Host, cached in the profile and never use guest CORS', async (t) => {
+  assert.equal(validateRemoteResourceUrl('https://cdn.test/lib.js').ok, true)
+  assert.equal(validateRemoteResourceUrl('http://127.0.0.1/a.js').ok, false)
+  assert.equal(validateRemoteResourceUrl('http://192.168.1.5/a.js').ok, false)
+  assert.equal(validateRemoteResourceUrl('http://localhost/a.js').ok, false)
+  assert.equal(validateRemoteResourceUrl('file:///C:/a.js').ok, false)
+  let calls = 0
+  const fetcher = async (url) => {
+    calls += 1
+    assert.equal(url, 'https://cdn.test/lib.js')
+    return new Response('window.remoteHelper = () => 42', { status: 200, headers: { 'content-type': 'application/javascript' } })
+  }
+  const h = mount(t, null, { fetcher })
+  const first = await h.request('POST', PREFIX + '/resource/fetch', { url: 'https://cdn.test/lib.js' })
+  assert.equal(first.status, 200)
+  assert.equal(first.body.ok, true)
+  assert.equal(first.body.content, 'window.remoteHelper = () => 42')
+  assert.equal(first.body.cached, false)
+  assert.equal(calls, 1)
+  const second = await h.request('POST', PREFIX + '/resource/fetch', { url: 'https://cdn.test/lib.js' })
+  assert.equal(second.body.ok, true)
+  assert.equal(second.body.cached, true)
+  assert.equal(calls, 1, 'fresh cache avoids downloading on every rule trigger')
+  const cacheFiles = fs.readdirSync(path.join(h.stateDir, '.cache', 'remote-resources'))
+  assert.ok(cacheFiles.some((name) => name.endsWith('.js')) && cacheFiles.some((name) => name.endsWith('.json')))
+  const rejected = await h.request('POST', PREFIX + '/resource/fetch', { url: 'http://127.0.0.1/steal.js' })
+  assert.equal(rejected.status, 400)
+  assert.equal(rejected.body.ok, false)
+  assert.equal(calls, 1, 'private addresses are rejected before any network call')
+})

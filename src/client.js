@@ -1,11 +1,11 @@
-// DSH client half for dsh-work-backdrop.
+// DSH client half for dsh-coffice (formerly dsh-work-backdrop).
 // build.mjs inlines logic.js, i18n.js, scripts.js and styles.js ahead of this file inside the
 // window.__ModuleLoader__.load factory, so all of their top-level names are in scope here.
 
 const React = require('react')
 const h = React.createElement
-const NS = 'dsh-work-backdrop'
-const PANEL_ID = 'dsh-work-backdrop'
+const NS = 'dsh-coffice'
+const PANEL_ID = 'dsh-coffice'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const TRANSIENT_LOAD_ERRORS = new Set([-7, -100, -101, -102, -105])
 const PLAY_RETRY_MS = 1800
@@ -124,9 +124,11 @@ export function apply(ctx) {
   // up; the real scope disposer still runs in normal unloads.
   const runtimeWindow = typeof window !== 'undefined' ? window : null
   if (runtimeWindow) {
-    const previous = runtimeWindow.__dshWorkBackdropRuntime
-    if (previous && typeof previous.dispose === 'function') {
-      try { previous.dispose() } catch (error) {}
+    for (const key of ['__dshWorkBackdropRuntime', '__dshCofficeRuntime', '__dshWorkBackdropLegacyRuntime']) {
+      const previous = runtimeWindow[key]
+      if (previous && typeof previous.dispose === 'function') {
+        try { previous.dispose() } catch (error) {}
+      }
     }
   }
 
@@ -141,10 +143,10 @@ export function apply(ctx) {
   }, 'dsh-work-backdrop:styles')
 
   const runtime = setupRuntime(ctx)
-  if (runtimeWindow) runtimeWindow.__dshWorkBackdropRuntime = runtime
+  if (runtimeWindow) runtimeWindow.__dshCofficeRuntime = runtime
   ctx.effect(() => () => {
-    if (runtimeWindow && runtimeWindow.__dshWorkBackdropRuntime === runtime) {
-      try { delete runtimeWindow.__dshWorkBackdropRuntime } catch (error) {}
+    if (runtimeWindow && runtimeWindow.__dshCofficeRuntime === runtime) {
+      try { delete runtimeWindow.__dshCofficeRuntime } catch (error) {}
     }
     runtime.dispose()
   }, 'dsh-work-backdrop:runtime')
@@ -209,29 +211,31 @@ export function apply(ctx) {
 function setupRuntime(ctx) {
   const bridge = desktopBridge()
   const supported = bridge !== undefined
-  const storage = safeStorage()
   const statusService = ctx.uiSession && ctx.uiSession.sessionStatus
   const rooms = createRoomRegistry({ validateUrl: validateCustomUrl })
-  rooms.register(createDouyinRoom({
-    douyinUrl: DOUYIN_URL,
-    buildPlayScript,
-    pauseScript: PAUSE_SCRIPT,
-  }))
-  rooms.register(createCustomRoom({
-    validateUrl: validateCustomUrl,
-    buildPlayScript,
-    pauseScript: PAUSE_SCRIPT,
-  }))
+  // There are NO built-in rooms. Every room, including the bundled Douyin example, comes from
+  // the profile's .dsh-coffice/rooms/<id>/room.json and is loaded asynchronously below.
+  let syncedRoomSig = ''
+  function syncRooms(prefs) {
+    const want = new Map()
+    for (const room of prefs.userRooms || []) want.set(room.id, room)
+    const sig = JSON.stringify([...want.values()])
+    if (sig === syncedRoomSig) return false
+    for (const room of rooms.list()) rooms.unregister(room.id)
+    for (const room of want.values()) {
+      try { rooms.register({ ...room, builtin: false, login: room.login === true }) } catch (error) {}
+    }
+    syncedRoomSig = sig
+    return true
+  }
+  const initialPrefs = normalizePrefs({ enabled: false, source: 'douyin', autoSwitch: true, dnd: false, sessionOpacity: 0.85, userRooms: [], customRules: {}, loginSlot: '' })
+  syncRooms(initialPrefs)
   const engine = createEngine({
-    prefs: loadPrefs(storage),
+    prefs: initialPrefs,
+    ruleDriven: true,
     visible: typeof document === 'undefined' ? true : document.visibilityState !== 'hidden' && document.hidden !== true,
     resolveRoomUrl: (prefs) => rooms.resolveUrl(prefs),
   })
-  let gmStore = {}
-  try { gmStore = normalizeGmStore(JSON.parse(storage && typeof storage.getItem === 'function' ? storage.getItem(GM_STORE_KEY) || '{}' : '{}')) } catch (error) { gmStore = {} }
-  function saveGmStore() {
-    try { if (storage && typeof storage.setItem === 'function') storage.setItem(GM_STORE_KEY, JSON.stringify(gmStore)) } catch (error) {}
-  }
   const publicRooms = {
     apiVersion: ROOM_API_VERSION,
     register: (raw) => rooms.register(raw),
@@ -239,12 +243,13 @@ function setupRuntime(ctx) {
     list: () => rooms.list(),
     subscribe: (fn) => rooms.subscribe(fn),
   }
-  try { window.__dshWorkBackdropRooms = publicRooms } catch (error) {}
+  try { window.__dshCofficeRooms = publicRooms; window.__dshWorkBackdropRooms = publicRooms } catch (error) {}
 
   // --- plugin-owned DOM under body: video host (below or above #root) and veil. The controls
   // are mounted through the shell.overlay slot, inside DSH's frame, by mountControls().
   const root = document.createElement('div')
-  root.id = 'dsh-work-backdrop-root'
+  root.id = 'dsh-coffice-root'
+  root.dataset.plugin = PLUGIN_ID
   root.dataset.layer = 'off'
   root.dataset.position = 'session'
   const videoHost = dom('div', { className: 'dwb-video-host' })
@@ -261,7 +266,7 @@ function setupRuntime(ctx) {
   root.append(videoHost, veil)
   // Drop roots/controls left behind by an older hot-reloaded build that had no single-runtime handoff.
   try {
-    for (const old of Array.from(document.querySelectorAll('#dsh-work-backdrop-root'))) {
+    for (const old of Array.from(document.querySelectorAll('#dsh-work-backdrop-root, #dsh-coffice-root'))) {
       if (old !== root) old.remove()
     }
     for (const old of Array.from(document.querySelectorAll('.dwb-controls'))) old.remove()
@@ -269,7 +274,10 @@ function setupRuntime(ctx) {
   try { document.body.insertBefore(root, document.body.firstChild || null) } catch (error) { try { document.body.appendChild(root) } catch (ignored) {} }
 
   // --- dialog (same settings form as the main panel)
-  const dialog = dom('div', { className: 'dwb-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('panel.settings') })
+  // DSH's shortcut system treats any [role="dialog"][aria-modal="true"] as an open modal. A hidden
+  // dialog with those attributes is therefore mistaken for an active modal and blocks DSH's own
+  // settings shortcut/menu item. Only expose the dialog semantics while the dialog is really open.
+  const dialog = dom('div', { className: 'dwb-dialog' })
   dialog.hidden = true
   const dialogBody = dom('div', { className: 'dwb-dialogBody' })
   const closeBtn = dom('button', { type: 'button', className: 'dwb-close', text: '×', 'aria-label': t('dialog.close'), title: t('dialog.close') })
@@ -292,21 +300,31 @@ function setupRuntime(ctx) {
   let painted = null
   let lastIntent = null
   let lastLayerPosition = null
+  let lastRulePhase = 'idle'
+  let wasEnabled = engine.getSnapshot().enabled
+  const startedCommandIds = new Set()
+  const pendingRuleGroups = new Set()
+  let workspaceLoaded = false
+  let workspaceLoading = false
+  let workspaceError = ''
+  let workspaceRoot = ''
+  let suppressPersist = true
+  let saveTimer = null
+  let savePending = null
+  let saveInFlight = false
+  let saveAgain = false
+  let ruleAutoContinue = false
   let pendingSessionPinFor = null
   let lastProbeId
   const mountedProbes = new Map()
   let activeProbeId
 
-  // Re-login starts from an empty in-memory DSH browser partition. The DSH desktop bridge keys
-  // partitions by workspace identity and never persists them, so a fresh slot is a fresh cookie
-  // jar without touching other partitions; it is written to storage only to survive hot reloads.
-  let loginSlot = ''
-  try { loginSlot = normalizeLoginSlot(storage && typeof storage.getItem === 'function' ? storage.getItem(LOGIN_SLOT_KEY) : '') } catch (error) { loginSlot = '' }
+  // Login slots are persisted in settings.json (never localStorage). Rotating gives a fresh
+  // in-memory DSH webview partition without touching cookies in other partitions.
   function rotateLoginSlot() {
-    loginSlot = 'l' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
-    try { if (storage && typeof storage.setItem === 'function') storage.setItem(LOGIN_SLOT_KEY, loginSlot) } catch (error) {}
+    engine.setPrefs({ loginSlot: 'l' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10) })
   }
-  function currentWorkspaceKey() { return workspaceKeyFor(loginSlot) }
+  function currentWorkspaceKey() { return workspaceKeyFor(engine.getSnapshot().prefs.loginSlot) }
 
   function getLayout() {
     try {
@@ -354,7 +372,7 @@ function setupRuntime(ctx) {
     } catch (error) {}
   }
 
-  // --- settings form (plain DOM, mounted in React panel, dialog, and cleaned up on unmount) --
+  // --- settings / room workbench -------------------------------------------------------------
   function urlMessage(value) {
     const result = validateCustomUrl(value)
     if (result.ok) return { text: t('settings.urlOk'), kind: 'ok' }
@@ -369,11 +387,6 @@ function setupRuntime(ctx) {
     engine.setPrefs({ roomRules: { ...all, [roomId]: { ...current, [key]: value } } })
   }
 
-  function applyUserscripts(next) {
-    engine.setPrefs({ userscripts: next })
-    try { reloadGuest() } catch (error) {}
-  }
-
   function roomScript(snapshot, hook) {
     const room = rooms.get(snapshot && snapshot.prefs ? snapshot.prefs.source : '')
     const stored = room && snapshot.prefs.roomRules ? snapshot.prefs.roomRules[room.id] : undefined
@@ -383,14 +396,129 @@ function setupRuntime(ctx) {
       const script = resolveRoomScript(room, hook, context)
       if (typeof script === 'string' && script) return script
     }
-    if (hook === 'play') return buildPlayScript({ muted: snapshot.muted === true, autoContinue: false })
+    if (hook === 'play') return buildPlayScript({ muted: snapshot.muted === true, autoContinue: ruleAutoContinue })
     if (hook === 'pause') return PAUSE_SCRIPT
     return null
   }
 
+  function newLocalId(prefix) {
+    return prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)
+  }
+
+  function roomLabel(room) {
+    return room && room.labelKey ? t(room.labelKey) : ((room && room.label) || '')
+  }
+
+  function roomDesc(room) {
+    return room && room.descKey ? t(room.descKey) : ((room && room.desc) || '')
+  }
+
+  function customGroupList(prefs, roomId, group) {
+    return (prefs.customRules && prefs.customRules[roomId] && prefs.customRules[roomId][group]) || []
+  }
+
+  function updateCustomRules(roomId, group, list) {
+    const prefs = engine.getSnapshot().prefs
+    const previous = (prefs.customRules && prefs.customRules[roomId]) || emptyRuleGroups()
+    const nextRoom = { ...emptyRuleGroups(), ...previous, [group]: list }
+    engine.setPrefs({ customRules: { ...(prefs.customRules || {}), [roomId]: nextRoom } })
+  }
+
+  function defaultRoomId(prefs) {
+    const all = rooms.list()
+    if (all.some((room) => room.id === prefs.source)) return prefs.source
+    return all.length > 0 ? all[0].id : 'general'
+  }
+
+  function emptyRuleGroups() {
+    return { working: [], after: [], returnSession: [], basic: [], switchOn: [] }
+  }
+
+  function switchActiveRoom(roomId) {
+    const prefs = engine.getSnapshot().prefs
+    const room = (prefs.userRooms || []).find((item) => item.id === roomId)
+    if (!room) return false
+    engine.setPrefs({ source: room.id, ruleGroups: room.ruleGroups || { ...DEFAULT_RULE_GROUPS } })
+    return true
+  }
+
+  function setActiveGroup(group, enabled) {
+    const prefs = engine.getSnapshot().prefs
+    const ruleGroups = { ...(prefs.ruleGroups || DEFAULT_RULE_GROUPS), [group]: enabled === true }
+    const userRooms = (prefs.userRooms || []).map((room) => room.id === prefs.source ? { ...room, ruleGroups } : room)
+    engine.setPrefs({ ruleGroups, userRooms })
+  }
+
+  function setActiveResources(resources) {
+    const prefs = engine.getSnapshot().prefs
+    const normalized = normalizeResources(resources)
+    const userRooms = (prefs.userRooms || []).map((room) => room.id === prefs.source ? { ...room, resources: normalized } : room)
+    engine.setPrefs({ userRooms })
+  }
+
+  async function readWorkspaceStatus() {
+    try {
+      if (typeof fetch !== 'function') return null
+      const response = await fetch('/dsh-coffice/state', { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+      const data = await response.json().catch(() => null)
+      if (response && response.ok === true && data && data.ok === true) return data
+      workspaceError = (data && data.error) || ('HTTP ' + (response ? response.status : '?'))
+      return null
+    } catch (error) { workspaceError = String(error && error.message || error); return null }
+  }
+
+  function schedulePersist() {
+    if (suppressPersist || !workspaceLoaded || disposed) return
+    savePending = workspaceToStored(engine.getSnapshot().prefs)
+    if (saveTimer !== null) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => { saveTimer = null; void flushPersist() }, 160)
+  }
+
+  async function flushPersist() {
+    if (!savePending || disposed) return
+    if (saveInFlight) { saveAgain = true; return }
+    saveInFlight = true
+    const payload = savePending
+    savePending = null
+    try {
+      const response = await hostRequest('/state', payload)
+      if (!response || response.ok !== true) {
+        workspaceError = (response && response.error) || '写入伴工室配置失败'
+      } else {
+        workspaceError = ''
+        if (response.root) workspaceRoot = response.root
+        if (Array.isArray(response.warnings) && response.warnings.length > 0) console.warn('[dsh-coffice] 配置目录有无法读取的文件：', response.warnings)
+      }
+    } catch (error) { workspaceError = String(error && error.message || error) }
+    saveInFlight = false
+    if (saveAgain) { saveAgain = false; schedulePersist() }
+  }
+
+  async function loadWorkspace() {
+    if (workspaceLoading) return
+    workspaceLoading = true
+    workspaceError = ''
+    const data = await readWorkspaceStatus()
+    workspaceLoading = false
+    if (!data) {
+      workspaceLoaded = true
+      suppressPersist = true
+      engine.setPrefs(normalizePrefs({ enabled: false, source: '', autoSwitch: true, dnd: false, sessionOpacity: 0.85, userRooms: [], customRules: {}, loginSlot: '' }))
+      suppressPersist = false
+      return
+    }
+    workspaceRoot = data.root || ''
+    const restored = workspaceFromStored(data)
+    suppressPersist = true
+    workspaceLoaded = true
+    syncRooms(restored)
+    engine.setPrefs(restored)
+    suppressPersist = false
+    engine.setPrefs({})
+  }
+
   function mountSettingsForm(container, variant) {
     container.textContent = ''
-    const ui = {}
     const form = dom('div', { className: 'dwb-form' })
     container.appendChild(form)
 
@@ -398,7 +526,6 @@ function setupRuntime(ctx) {
       form.appendChild(dom('h1', { className: 'dwb-title', text: t('panel.title') }))
       form.appendChild(dom('p', { className: 'dwb-sub', text: t('panel.desc') }))
     }
-
     if (!supported) {
       form.appendChild(dom('div', { className: 'dwb-banner' },
         dom('strong', { text: t('banner.unsupportedTitle') }),
@@ -410,367 +537,633 @@ function setupRuntime(ctx) {
     const statusBar = dom('div', { className: 'dwb-statusBar', 'aria-live': 'polite' }, statusDot, statusText)
     form.appendChild(statusBar)
 
+    let activeTab = defaultRoomId(engine.getSnapshot().prefs)
+    let tabsBar = dom('div', { className: 'dwb-tabs', role: 'tablist', 'aria-label': '伴工室配置' })
+    let tabSig = ''
+    let paneHost = dom('div', { className: 'dwb-paneHost' })
+    let paneSig = ''
+    let paneEl = null
+    let paneUpdate = null
+    let paneDispose = null
+    form.append(tabsBar, paneHost)
 
-    function makeToggle(key, labelKey, descKey) {
+    // Floating editors (new room / import / export / rule script). They are appended to <body> so
+    // they can be reached from the main panel and from the title-bar dialog alike. Only while one
+    // is open does it carry dialog semantics.
+    let toolOverlay = null
+    let toolCleanup = null
+    function closeTool() {
+      if (toolCleanup) { try { toolCleanup() } catch (error) {} toolCleanup = null }
+      if (toolOverlay) { try { toolOverlay.remove() } catch (error) {} }
+      toolOverlay = null
+    }
+    function openTool(title) {
+      closeTool()
+      const overlay = dom('div', { className: 'dwb-dialog dwb-toolOverlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': title })
+      const body = dom('div', { className: 'dwb-dialogBody' })
+      const closeBtn = dom('button', { type: 'button', className: 'dwb-close', text: '×', 'aria-label': '关闭', title: '关闭' })
+      const card = dom('div', { className: 'dwb-card dwb-toolCard' },
+        dom('div', { className: 'dwb-dialogHead' }, dom('h2', { className: 'dwb-title', text: title }), closeBtn), body)
+      overlay.appendChild(card)
+      overlay.addEventListener('click', (event) => { if (event.target === overlay) closeTool() })
+      closeBtn.addEventListener('click', () => closeTool())
+      overlay.addEventListener('keydown', (event) => { if (event.key === 'Escape') { if (event.stopPropagation) event.stopPropagation(); closeTool() } })
+      document.body.appendChild(overlay)
+      toolOverlay = overlay
+      return { body, overlay }
+    }
+
+    function field(labelText, input, hint) {
+      const wrap = dom('div', { className: 'dwb-inputWrap dwb-ruleField' }, dom('label', { className: 'dwb-rowLabel', text: labelText }), input)
+      if (hint) wrap.appendChild(dom('div', { className: 'dwb-rowDesc', text: hint }))
+      return wrap
+    }
+
+    function makeTextInput(value, placeholder) {
       const input = document.createElement('input')
-      input.type = 'checkbox'
-      input.className = 'dwb-check'
-      input.id = 'dwb-' + variant + '-' + key
-      input.setAttribute('role', 'switch')
-      input.addEventListener('change', () => { engine.setPrefs({ [key]: input.checked }) })
-      ui[key] = input
-      return dom('div', { className: 'dwb-row' },
-        dom('div', { className: 'dwb-rowText' },
-          dom('label', { className: 'dwb-rowLabel', htmlFor: input.id, text: t(labelKey) }),
-          dom('span', { className: 'dwb-rowDesc', text: t(descKey) })),
-        dom('label', { className: 'dwb-switch' }, input, dom('span', { className: 'dwb-slider' })))
+      input.type = 'text'
+      input.className = 'dwb-input'
+      input.value = value || ''
+      if (placeholder) input.placeholder = placeholder
+      input.spellcheck = false
+      input.autocomplete = 'off'
+      return input
     }
 
-    form.appendChild(dom('div', { className: 'dwb-section' },
-      dom('h3', { className: 'dwb-sectionTitle', text: t('settings.general') }),
-      makeToggle('enabled', 'settings.enabled', 'settings.enabledDesc'),
-      makeToggle('autoSwitch', 'settings.autoSwitch', 'settings.autoSwitchDesc'),
-      makeToggle('autoPlay', 'settings.autoPlay', 'settings.autoPlayDesc'),
-      makeToggle('autoPauseOnDone', 'settings.autoPause', 'settings.autoPauseDesc'),
-      makeToggle('keepPlayingInSession', 'settings.keepPlayingInSession', 'settings.keepPlayingInSessionDesc'),
-      makeToggle('autoMute', 'settings.autoMute', 'settings.autoMuteDesc'),
-      makeToggle('dnd', 'settings.dnd', 'settings.dndDesc')))
-
-    // appearance
-    const range = document.createElement('input')
-    range.type = 'range'
-    range.className = 'dwb-range'
-    range.id = 'dwb-' + variant + '-opacity'
-    range.min = String(OPACITY_MIN)
-    range.max = String(OPACITY_MAX)
-    range.step = '0.05'
-    range.addEventListener('input', () => { engine.setPrefs({ sessionOpacity: Number(range.value) }) })
-    const opacityValue = dom('span', { className: 'dwb-value' })
-    ui.sessionOpacity = range
-    form.appendChild(dom('div', { className: 'dwb-section' },
-      dom('h3', { className: 'dwb-sectionTitle', text: t('settings.appearance') }),
-      dom('div', { className: 'dwb-row' },
-        dom('div', { className: 'dwb-rowText' },
-          dom('label', { className: 'dwb-rowLabel', htmlFor: range.id, text: t('settings.opacity') }),
-          dom('span', { className: 'dwb-rowDesc', text: t('settings.opacityDesc') })),
-        dom('div', { className: 'dwb-inline' }, range, opacityValue))))
-
-    // content source: rooms registered in the registry (built-in + third-party)
-    const select = document.createElement('select')
-    select.className = 'dwb-select'
-    select.id = 'dwb-' + variant + '-source'
-    select.setAttribute('aria-label', t('settings.source'))
-    select.addEventListener('change', () => { engine.setPrefs({ source: select.value }) })
-    ui.source = select
-    let roomOptionsSig = ''
-    function roomLabel(room) {
-      return room && room.labelKey ? t(room.labelKey) : ((room && room.label) || '')
-    }
-    function roomDesc(room) {
-      return room && room.descKey ? t(room.descKey) : ((room && room.desc) || '')
-    }
-    function rebuildRoomOptions(prefs) {
-      const list = rooms.list()
-      const sig = list.map((room) => room.id + '=' + roomLabel(room)).join('|') + '|' + prefs.source
-      if (sig === roomOptionsSig) return
-      roomOptionsSig = sig
-      select.textContent = ''
-      for (const room of list) {
-        const option = document.createElement('option')
-        option.value = room.id
-        option.textContent = roomLabel(room)
-        select.appendChild(option)
-      }
-      if (prefs.source && !list.some((room) => room.id === prefs.source)) {
-        const option = document.createElement('option')
-        option.value = prefs.source
-        option.textContent = prefs.source
-        select.appendChild(option)
-      }
+    function makeTextArea(value, placeholder) {
+      const input = document.createElement('textarea')
+      input.className = 'dwb-input dwb-textarea'
+      input.value = value || ''
+      if (placeholder) input.placeholder = placeholder
+      input.spellcheck = false
+      return input
     }
 
-    const urlInput = document.createElement('input')
-    urlInput.type = 'text'
-    urlInput.className = 'dwb-input'
-    urlInput.id = 'dwb-' + variant + '-url'
-    urlInput.placeholder = t('settings.urlPlaceholder')
-    urlInput.spellcheck = false
-    urlInput.autocomplete = 'off'
-    const urlMsg = dom('div', { className: 'dwb-msg' })
-    const urlWrap = dom('div', { className: 'dwb-inputWrap' },
-      dom('label', { className: 'dwb-rowLabel', htmlFor: urlInput.id, text: t('settings.urlLabel') }),
-      urlInput, urlMsg,
-      dom('div', { className: 'dwb-rowDesc', text: t('settings.urlHelp') }))
-    let urlDraft = ''
-    function showUrlMessage() {
-      const msg = urlMessage(urlDraft)
-      urlMsg.textContent = msg.text
-      urlMsg.dataset.kind = msg.kind
-    }
-    urlInput.addEventListener('input', () => { urlDraft = urlInput.value; showUrlMessage() })
-    urlInput.addEventListener('change', () => { engine.setPrefs({ customUrl: urlInput.value.trim() }) })
-    form.appendChild(dom('div', { className: 'dwb-section' },
-      dom('h3', { className: 'dwb-sectionTitle', text: t('settings.source') }),
-      dom('p', { className: 'dwb-sub', text: t('rooms.desc') }),
-      dom('div', { className: 'dwb-row' },
-        dom('div', { className: 'dwb-rowText' },
-          dom('label', { className: 'dwb-rowLabel', htmlFor: select.id, text: t('settings.source') })),
-        dom('div', { className: 'dwb-inline' }, select)),
-      urlWrap))
-
-    // room-specific declarative rules
-    const roomRulesBody = dom('div', { className: 'dwb-roomRules' })
-    form.appendChild(dom('div', { className: 'dwb-section' },
-      dom('h3', { className: 'dwb-sectionTitle', text: t('rooms.rules') }),
-      roomRulesBody))
-    let roomRulesSig = ''
-    let ruleControls = []
-    function rebuildRoomRules(room) {
-      roomRulesBody.textContent = ''
-      ruleControls = []
-      if (!room || !Array.isArray(room.rules) || room.rules.length === 0) {
-        roomRulesBody.appendChild(dom('p', { className: 'dwb-sub', text: t('rooms.noRules') }))
-        return
-      }
-      for (const field of room.rules) {
-        const id = 'dwb-' + variant + '-room-' + room.id + '-' + field.key
-        const label = field.labelKey ? t(field.labelKey) : (field.label || field.key)
-        const desc = field.descKey ? t(field.descKey) : (field.desc || '')
-        let control
-        if (field.type === 'toggle') {
-          control = document.createElement('input')
-          control.type = 'checkbox'
-          control.className = 'dwb-check'
-          control.id = id
-          control.setAttribute('role', 'switch')
-          control.addEventListener('change', () => setRoomRule(room.id, field.key, control.checked))
-          ruleControls.push({ field, control })
-          roomRulesBody.appendChild(dom('div', { className: 'dwb-row' },
-            dom('div', { className: 'dwb-rowText' },
-              dom('label', { className: 'dwb-rowLabel', htmlFor: id, text: label }),
-              desc ? dom('span', { className: 'dwb-rowDesc', text: desc }) : null),
-            dom('label', { className: 'dwb-switch' }, control, dom('span', { className: 'dwb-slider' }))))
-          continue
-        }
-        if (field.type === 'select') {
-          control = document.createElement('select')
-          control.className = 'dwb-select'
-          for (const opt of field.options || []) {
-            const option = document.createElement('option')
-            option.value = opt.value
-            option.textContent = opt.label || opt.value
-            control.appendChild(option)
-          }
-          control.addEventListener('change', () => setRoomRule(room.id, field.key, control.value))
-        } else if (field.type === 'textarea') {
-          control = document.createElement('textarea')
-          control.className = 'dwb-input dwb-textarea'
-          if (field.placeholder) control.placeholder = field.placeholder
-          if (field.maxLength) control.maxLength = field.maxLength
-          control.addEventListener('change', () => setRoomRule(room.id, field.key, control.value))
-        } else {
-          control = document.createElement('input')
-          control.type = field.type === 'number' ? 'number' : 'text'
-          control.className = 'dwb-input'
-          if (field.type === 'number') {
-            control.min = String(field.min)
-            control.max = String(field.max)
-            control.step = String(field.step)
-          } else if (field.maxLength) control.maxLength = field.maxLength
-          if (field.placeholder) control.placeholder = field.placeholder
-          control.addEventListener('change', () => {
-            if (field.type === 'number') {
-              const n = Number(control.value)
-              if (Number.isFinite(n)) setRoomRule(room.id, field.key, n)
-            } else setRoomRule(room.id, field.key, control.value)
-          })
-        }
-        control.id = id
-        if (!control.getAttribute('aria-label')) control.setAttribute('aria-label', label)
-        ruleControls.push({ field, control })
-        roomRulesBody.appendChild(dom('div', { className: 'dwb-inputWrap dwb-ruleField' },
-          dom('label', { className: 'dwb-rowLabel', htmlFor: id, text: label }),
-          control,
-          desc ? dom('div', { className: 'dwb-rowDesc', text: desc }) : null))
-      }
+    function confirmAction(message) {
+      try { return typeof window.confirm === 'function' ? window.confirm(message) : true } catch (error) { return false }
     }
 
-    // Tampermonkey-style userscripts: stored inside the plugin's local preferences
-    const usList = dom('div', { className: 'dwb-usList' })
-    const usAddBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('userscripts.add') })
-    usAddBtn.addEventListener('click', () => {
-      const snap = engine.getSnapshot()
-      const seed = snap.prefs.source === 'custom' ? snap.prefs.customUrl : (snap.url || DOUYIN_URL)
-      const record = { id: generateUserscriptId(), name: '我的脚本', enabled: true, source: userscriptTemplate(seed) }
-      applyUserscripts([...(snap.prefs.userscripts || []), record])
-    })
-    form.appendChild(dom('div', { className: 'dwb-section' },
-      dom('h3', { className: 'dwb-sectionTitle', text: t('userscripts.title') }),
-      dom('p', { className: 'dwb-sub', text: t('userscripts.desc') }),
-      usList,
-      dom('div', { className: 'dwb-btnRow' }, usAddBtn)))
-    let usSig = ''
-    function renderUserscripts(prefs) {
-      const list = prefs.userscripts || []
-      const sig = JSON.stringify(list)
-      if (sig === usSig) return
-      usSig = sig
-      usList.textContent = ''
-      if (list.length === 0) {
-        usList.appendChild(dom('p', { className: 'dwb-sub', text: t('userscripts.noScripts') }))
-        return
-      }
-      list.forEach((record, index) => {
-        const parsed = parseUserscript(record.source)
-        const meta = parsed.meta || { name: record.name || 'userscript' }
-        const nameInput = document.createElement('input')
-        nameInput.type = 'text'
-        nameInput.className = 'dwb-input'
-        nameInput.value = record.name || meta.name || ''
-        nameInput.placeholder = t('userscripts.name')
-        nameInput.disabled = !supported
-        const sourceInput = document.createElement('textarea')
-        sourceInput.className = 'dwb-input dwb-textarea dwb-usSource'
-        sourceInput.value = record.source || ''
-        sourceInput.spellcheck = false
-        sourceInput.disabled = !supported
-        sourceInput.setAttribute('aria-label', t('userscripts.editor'))
-        const enabledInput = document.createElement('input')
-        enabledInput.type = 'checkbox'
-        enabledInput.className = 'dwb-check'
-        enabledInput.id = 'dwb-' + variant + '-us-' + index
-        enabledInput.setAttribute('role', 'switch')
-        enabledInput.checked = record.enabled !== false
-        enabledInput.disabled = !supported
-        const enabledState = { checked: enabledInput.checked }
-        enabledInput.addEventListener('change', () => {
-          enabledState.checked = enabledInput.checked
-          const snap = engine.getSnapshot()
-          const next = (snap.prefs.userscripts || []).map((item) => item.id === record.id ? { ...item, enabled: enabledInput.checked } : item)
-          applyUserscripts(next)
-        })
-        const metaLine = dom('div', { className: 'dwb-usMeta' })
-        if (parsed.ok) {
-          metaLine.dataset.kind = 'ok'
-          metaLine.textContent = formatUserscriptMatch(meta)
-        } else {
-          metaLine.dataset.kind = 'error'
-          metaLine.textContent = t('userscripts.invalidHeader')
-        }
-        const saveBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('userscripts.save') })
-        saveBtn.disabled = !supported
-        saveBtn.addEventListener('click', () => {
-          const parsedNow = parseUserscript(sourceInput.value)
-          if (!parsedNow.ok) {
-            metaLine.dataset.kind = 'error'
-            metaLine.textContent = t('userscripts.invalidHeader')
-            return
-          }
-          const snap = engine.getSnapshot()
-          const next = (snap.prefs.userscripts || []).map((item) => item.id === record.id
-            ? { ...item, name: nameInput.value.trim() || parsedNow.meta.name || item.name, enabled: enabledInput.checked, source: sourceInput.value }
-            : item)
-          applyUserscripts(next)
-          metaLine.dataset.kind = 'ok'
-          metaLine.textContent = t('userscripts.saved')
-        })
-        const delBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('userscripts.delete') })
-        delBtn.disabled = !supported
-        delBtn.addEventListener('click', () => {
-          const snap = engine.getSnapshot()
-          applyUserscripts((snap.prefs.userscripts || []).filter((item) => item.id !== record.id))
-        })
-        usList.appendChild(dom('div', { className: 'dwb-usCard' },
-          dom('div', { className: 'dwb-usHead' },
-            dom('span', { className: 'dwb-usIndex', text: '#' + (index + 1) }),
-            dom('label', { className: 'dwb-usSwitch' }, enabledInput, dom('span', { className: 'dwb-slider' })),
-            dom('span', { className: 'dwb-usEnabled', text: t('userscripts.enabled') })),
-          nameInput,
-          sourceInput,
-          metaLine,
-          dom('div', { className: 'dwb-usActions' }, saveBtn, delBtn)))
+    // --- floating editors ---------------------------------------------------------------------
+    function bufferToBase64(buffer) {
+      const bytes = new Uint8Array(buffer)
+      let binary = ''
+      const step = 0x8000
+      for (let i = 0; i < bytes.length; i += step) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step))
+      return btoa(binary)
+    }
+
+    function base64ToBytes(text) {
+      const binary = atob(text)
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+      return bytes
+    }
+
+    function openRoomEditor(existing) {
+      const { body } = openTool('编辑伴工室')
+      const labelInput = makeTextInput(existing ? existing.label : '', '例如：午休小剧场')
+      const urlInput = makeTextInput(existing ? existing.url : '', 'https://example.com/')
+      const descInput = makeTextInput(existing ? (existing.desc || '') : '', '一句话描述（可选）')
+      const msg = dom('div', { className: 'dwb-msg' })
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '保存' })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      cancel.addEventListener('click', closeTool)
+      save.addEventListener('click', () => {
+        const label = labelInput.value.trim()
+        if (!label) { msg.dataset.kind = 'error'; msg.textContent = '请填写伴工室名称'; return }
+        const checked = validateCustomUrl(urlInput.value)
+        if (!checked.ok) { msg.dataset.kind = 'error'; msg.textContent = urlMessage(urlInput.value).text; return }
+        const desc = descInput.value.trim().slice(0, 200)
+        const prefs = engine.getSnapshot().prefs
+        if (!existing) { msg.dataset.kind = 'error'; msg.textContent = '请通过导入压缩包添加伴工室'; return }
+        const next = (prefs.userRooms || []).map((room) => room.id === existing.id ? { ...room, label: label.slice(0, 40), url: checked.url, desc } : room)
+        engine.setPrefs({ userRooms: next })
+        closeTool()
       })
+      body.append(field('名称', labelInput, '显示在标签和顶部状态胶囊旁。'), field('网页链接', urlInput, '仅 http / https，不接受本机或局域网地址。'), field('描述', descInput), msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
+      try { labelInput.focus() } catch (error) {}
     }
 
-    // actions
-    const backBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('settings.back') })
-    const reloadBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('settings.reload') })
-    backBtn.addEventListener('click', () => runtimeActions.back())
-    reloadBtn.addEventListener('click', () => runtimeActions.reload())
-    ui.backBtn = backBtn
-    ui.reloadBtn = reloadBtn
-    form.appendChild(dom('div', { className: 'dwb-section' },
-      dom('h3', { className: 'dwb-sectionTitle', text: t('settings.actions') }),
-      dom('div', { className: 'dwb-row' },
-        dom('div', { className: 'dwb-rowText' },
-          dom('span', { className: 'dwb-rowLabel', text: t('settings.back') }),
-          dom('span', { className: 'dwb-rowDesc', text: t('settings.backDesc') })),
-        dom('div', { className: 'dwb-inline' }, backBtn)),
-      dom('div', { className: 'dwb-row' },
-        dom('div', { className: 'dwb-rowText' },
-          dom('span', { className: 'dwb-rowLabel', text: t('settings.reload') })),
-        dom('div', { className: 'dwb-inline' }, reloadBtn)),
-      dom('div', { className: 'dwb-row' },
-        dom('div', { className: 'dwb-rowText' },
-          dom('span', { className: 'dwb-rowLabel', text: t('settings.shortcut') }),
-          dom('span', { className: 'dwb-rowDesc', text: t('status.toggleTitle') })),
-        dom('div', { className: 'dwb-inline' }, dom('span', { className: 'dwb-kbd', text: 'Ctrl+Alt+D' })))))
+    function incomingRoomFromJson(text) {
+      const raw = JSON.parse(text)
+      if (!raw || typeof raw !== 'object') throw new Error('不是有效的伴工室配置')
+      if (raw.format === 'dsh-coffice.room.v1' || raw.pack === true) {
+        const parsed = parseRoomPack(raw)
+        if (!parsed.ok) throw new Error('旧版插件包无效：' + parsed.error)
+        const pack = parsed.pack
+        return { room: { ...pack.room, ruleGroups: { ...DEFAULT_RULE_GROUPS }, login: false, resources: {} }, rules: pack.rules }
+      }
+      const id = raw.id
+      if (!validRoomId(id)) throw new Error('房间标识无效（仅小写字母/数字/-）')
+      const room = normalizeUserRooms([{ id, label: raw.label || raw.name, url: raw.url, desc: raw.desc || raw.description, login: raw.login === true, ruleGroups: normalizeRuleGroups(raw.ruleGroups), resources: normalizeResources(raw.resources) }])[0]
+      if (!room) throw new Error('伴工室名称或链接无效')
+      const rules = normalizeCustomRules({ [id]: raw.rules && typeof raw.rules === 'object' ? raw.rules : {} })[id] || emptyRuleGroups()
+      return { room, rules }
+    }
 
-    form.appendChild(dom('p', { className: 'dwb-foot', text: t('settings.foot') }))
+    function installIncomingRoom(room, rules) {
+      const prefs = engine.getSnapshot().prefs
+      const exists = (prefs.userRooms || []).some((item) => item.id === room.id)
+      if (exists && !confirmAction('已有标识为「' + room.id + '」的伴工室，用导入的配置覆盖它吗？')) return false
+      const nextRooms = [...(prefs.userRooms || []).filter((item) => item.id !== room.id), room]
+      const nextRules = { ...(prefs.customRules || {}), [room.id]: rules }
+      activeTab = room.id
+      engine.setPrefs({ userRooms: nextRooms, customRules: nextRules, source: room.id, ruleGroups: { ...(room.ruleGroups || DEFAULT_RULE_GROUPS) } })
+      return true
+    }
+
+    async function importZipFile(file) {
+      const bytes = await file.arrayBuffer()
+      const response = await hostRequest('/room/import', { archive: bufferToBase64(bytes) })
+      if (!response || response.ok !== true || !response.room) throw new Error((response && response.error) || '压缩包无法读取')
+      const incoming = response.room
+      const rules = normalizeCustomRules({ [incoming.id]: incoming.rules || {} })[incoming.id] || emptyRuleGroups()
+      const room = normalizeUserRooms([{ ...incoming, rules: undefined, ruleGroups: normalizeRuleGroups(incoming.ruleGroups), resources: normalizeResources(incoming.resources) }])[0]
+      if (!room) throw new Error('压缩包里的 room.json 无效')
+      installIncomingRoom(room, rules)
+    }
+
+    async function importFolderFiles(fileList) {
+      const files = Array.from(fileList || [])
+      const roomFiles = files.filter((file) => /(^|\/)room\.json$/i.test(file.webkitRelativePath || file.name))
+      if (roomFiles.length === 0) throw new Error('文件夹里没有 room.json')
+      roomFiles.sort((a, b) => (a.webkitRelativePath || '').length - (b.webkitRelativePath || '').length)
+      const chosen = roomFiles[0]
+      const rel = chosen.webkitRelativePath || chosen.name
+      const slash = rel.lastIndexOf('/')
+      const base = slash >= 0 ? rel.slice(0, slash + 1) : ''
+      const raw = JSON.parse(await chosen.text())
+      const resources = {}
+      for (const file of files) {
+        const name = file.webkitRelativePath || file.name
+        if (!name.startsWith(base + 'resources/')) continue
+        if (file.size > 65536) continue
+        resources[name.slice(base.length)] = await file.text()
+      }
+      raw.resources = resources
+      const { room, rules } = incomingRoomFromJson(JSON.stringify(raw))
+      installIncomingRoom(room, rules)
+    }
+
+    function openImportEditor() {
+      const { body } = openTool('导入伴工室')
+      const ta = makeTextArea('', '也可以直接粘贴 room.json / 旧版插件包 JSON…')
+      ta.classList.add('dwb-usSource')
+      ta.setAttribute('aria-label', '伴工室 JSON')
+      const msg = dom('div', { className: 'dwb-msg' })
+      const setBusy = (text) => { msg.dataset.kind = 'ok'; msg.textContent = text }
+      const showError = (error) => { msg.dataset.kind = 'error'; msg.textContent = String(error && error.message || error) }
+      const zipFile = document.createElement('input')
+      zipFile.type = 'file'; zipFile.accept = '.zip,.json,application/zip,application/json'; zipFile.style.display = 'none'
+      zipFile.addEventListener('change', () => {
+        const file = zipFile.files && zipFile.files[0]
+        if (!file) return
+        setBusy('正在读取 ' + file.name + '…')
+        const job = /\.zip$/i.test(file.name) || file.type === 'application/zip'
+          ? importZipFile(file)
+          : file.text().then((text) => { const inc = incomingRoomFromJson(text); installIncomingRoom(inc.room, inc.rules) })
+        Promise.resolve(job).then(() => { closeTool() }).catch(showError).finally(() => { try { zipFile.value = '' } catch (error) {} })
+      })
+      const zipLabel = dom('label', { className: 'dwb-btn dwb-btnPrimary', text: '选择 zip 压缩包…' }, zipFile)
+      const folder = document.createElement('input')
+      folder.type = 'file'; folder.multiple = true; folder.style.display = 'none'
+      try { folder.webkitdirectory = true } catch (error) {}
+      folder.addEventListener('change', () => {
+        if (!folder.files || folder.files.length === 0) return
+        setBusy('正在读取文件夹…')
+        Promise.resolve(importFolderFiles(folder.files)).then(() => { closeTool() }).catch(showError).finally(() => { try { folder.value = '' } catch (error) {} })
+      })
+      const folderLabel = dom('label', { className: 'dwb-btn', text: '选择房间文件夹…' }, folder)
+      const install = dom('button', { type: 'button', className: 'dwb-btn', text: '安装上面的 JSON' })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      cancel.addEventListener('click', closeTool)
+      install.addEventListener('click', () => {
+        try { const inc = incomingRoomFromJson(ta.value); if (installIncomingRoom(inc.room, inc.rules)) closeTool() } catch (error) { showError(error) }
+      })
+      body.append(
+        dom('p', { className: 'dwb-sub', text: '推荐导入 zip：把一个伴工室目录（例如抖音的 userRooms/douyin，里面有 room.json 和 resources/）压缩后选择；也可以选择整个房间文件夹，或粘贴 room.json 文本。同名伴工室会先询问再覆盖。' }),
+        dom('div', { className: 'dwb-btnRow' }, zipLabel, folderLabel), ta, msg, dom('div', { className: 'dwb-btnRow' }, install, cancel))
+    }
+
+    function openExportEditor(roomId) {
+      const { body } = openTool('导出伴工室')
+      const msg = dom('div', { className: 'dwb-msg' })
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '下载 .zip' })
+      const close = dom('button', { type: 'button', className: 'dwb-btn', text: '关闭' })
+      close.addEventListener('click', closeTool)
+      save.addEventListener('click', () => {
+        const snapshot = engine.getSnapshot()
+        const room = (snapshot.prefs.userRooms || []).find((item) => item.id === roomId)
+        if (!room) { msg.dataset.kind = 'error'; msg.textContent = '伴工室不存在'; return }
+        msg.dataset.kind = 'ok'; msg.textContent = '正在打包…'
+        const payloadRoom = { ...room, rules: null }
+        hostRequest('/room/export', { id: roomId, room: { ...room, rules: (snapshot.prefs.customRules || {})[roomId] || emptyRuleGroups() } }).then((response) => {
+          if (!response || response.ok !== true || !response.archive) throw new Error((response && response.error) || '导出失败，Host 接口不可用')
+          const bytes = base64ToBytes(response.archive)
+          const blob = new Blob([bytes], { type: 'application/zip' })
+          const url = URL.createObjectURL(blob)
+          const link = document.createElement('a')
+          link.href = url; link.download = response.filename || ('dsh-coffice-' + roomId + '.zip'); link.style.display = 'none'
+          document.body.appendChild(link); link.click(); link.remove()
+          setTimeout(() => { try { URL.revokeObjectURL(url) } catch (error) {} }, 15000)
+          msg.dataset.kind = 'ok'; msg.textContent = '已生成压缩包：room.json + resources/ 完整打包，可直接分享给其他伴工导入。'
+        }).catch((error) => { msg.dataset.kind = 'error'; msg.textContent = String(error && error.message || error) })
+      })
+      body.append(dom('p', { className: 'dwb-sub', text: '导出会包含这个伴工室的 room.json（名称、链接、四类规则、总开关规则）以及 resources/ 下的全部文件。解压后就是可直接放进 .dsh-coffice/rooms/ 的房间目录；其他伴工用「导入伴工室」选择压缩包或文件夹即可。' }), msg, dom('div', { className: 'dwb-btnRow' }, save, close))
+    }
+
+    function openResourceEditor(roomId) {
+      const { body } = openTool('添加资源文件')
+      const nameInput = makeTextInput('', 'resources/helper.js')
+      const area = makeTextArea('', '// 这里写 JS / JSON / 文本资源。规则开头用 // @require ./resources/helper.js 引入。\n// 也可以直接写 // @require https://example.com/lib.js 引用远程链接。')
+      area.classList.add('dwb-usSource')
+      const msg = dom('div', { className: 'dwb-msg' })
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '保存到 resources/' })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      cancel.addEventListener('click', closeTool)
+      save.addEventListener('click', () => {
+        let name = nameInput.value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+        if (!name) { msg.dataset.kind = 'error'; msg.textContent = '请填写文件名，例如 resources/helper.js'; return }
+        if (!name.startsWith('resources/')) name = 'resources/' + name
+        const prefs = engine.getSnapshot().prefs
+        const room = (prefs.userRooms || []).find((item) => item.id === roomId)
+        if (!room) return
+        const probe = normalizeResources({ [name]: area.value })
+        if (!Object.prototype.hasOwnProperty.call(probe, name) || probe[name] !== area.value) { msg.dataset.kind = 'error'; msg.textContent = '文件名只能是字母数字 . _ -，大小不超过 64KB，总数不超过 32 个'; return }
+        setActiveResources({ ...(room.resources || {}), [name]: area.value })
+        closeTool()
+      })
+      body.append(dom('p', { className: 'dwb-sub', text: '资源文件保存在 .dsh-coffice/rooms/' + roomId + '/resources/ 下。路径请用 resources/ 开头（可以加子目录）；建议只放自己信任的脚本。' }), field('文件路径', nameInput), field('文件内容', area), msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
+      try { nameInput.focus() } catch (error) {}
+    }
+
+    function openRuleEditor(roomId, group, existing) {
+      const { body } = openTool(existing ? '编辑伴工规则' : '添加伴工规则')
+      const nameInput = makeTextInput(existing ? existing.name : '', '例如：开工先静音')
+      const typeSelect = document.createElement('select')
+      typeSelect.className = 'dwb-select'
+      for (const item of [['script', '网页脚本（注入伴工室页面）'], ['command', '本机命令（运行前会再次确认）']]) {
+        const option = document.createElement('option'); option.value = item[0]; option.textContent = item[1]; typeSelect.appendChild(option)
+      }
+      typeSelect.value = existing && existing.type === 'command' ? 'command' : 'script'
+      const scriptArea = makeTextArea(existing ? existing.source : '', "// 在当前伴工室页面里执行的 JavaScript\n// 可以引入本房间资源或远程链接：\n// @require ./resources/helper.js\n// @require https://example.com/lib.js\ncoffice.play({ muted: false });\n")
+      scriptArea.classList.add('dwb-usSource')
+      scriptArea.setAttribute('aria-label', '规则脚本')
+      const cmdInput = makeTextInput(existing ? existing.command : '', '例如：start \"\" \"C:\\Tools\\app.exe\"')
+      const serviceCheck = document.createElement('input')
+      serviceCheck.type = 'checkbox'; serviceCheck.className = 'dwb-check'; serviceCheck.setAttribute('role', 'switch')
+      serviceCheck.checked = existing ? existing.service === true : true
+      const scriptWrap = field('网页脚本', scriptArea, '可使用 coffice.play / pause / setAutoContinue / context 等 API；用 // @require ./resources/xxx.js 引入房间资源，或用 // @require https://… 引入远程链接（Host 下载并缓存，规则执行时内联）。')
+      const commandWrap = dom('div', null,
+        field('本机命令', cmdInput, '命令在本机执行，权限与 DSH 相同。只运行你信任的命令，并用引号包住带空格的路径。每次执行前都会列出完整命令并要求确认。'),
+        dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', text: '作为服务运行：关闭总开关时终止我启动的进程' })), dom('label', { className: 'dwb-switch' }, serviceCheck, dom('span', { className: 'dwb-slider' }))),
+        dom('div', { className: 'dwb-warning', text: '⚠ 安全提醒：伴工室配置可以携带脚本或命令。命令每次执行前都会列出完整内容并让你确认；总开关关闭、规则停用、房间删除或插件卸载时，本插件只终止自己启动的进程。' }))
+      const msg = dom('div', { className: 'dwb-msg' })
+      const refreshType = () => {
+        const isCommand = typeSelect.value === 'command'
+        scriptWrap.hidden = isCommand
+        commandWrap.hidden = !isCommand
+      }
+      typeSelect.addEventListener('change', refreshType)
+      refreshType()
+      const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '保存' })
+      const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
+      cancel.addEventListener('click', closeTool)
+      save.addEventListener('click', () => {
+        const type = typeSelect.value === 'command' ? 'command' : 'script'
+        const name = nameInput.value.trim()
+        if (!name) { msg.dataset.kind = 'error'; msg.textContent = '请填写规则名称'; return }
+        if (type === 'script' && !scriptArea.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = '请填写要执行的脚本'; return }
+        if (type === 'command' && !cmdInput.value.trim()) { msg.dataset.kind = 'error'; msg.textContent = '请填写要运行的命令'; return }
+        const raw = { id: existing ? existing.id : newLocalId('rule'), type, name, enabled: existing ? existing.enabled !== false : true, source: scriptArea.value, command: cmdInput.value, service: serviceCheck.checked }
+        const normalized = normalizeCustomRule(raw)
+        if (!normalized) { msg.dataset.kind = 'error'; msg.textContent = '规则内容无效'; return }
+        const prefs = engine.getSnapshot().prefs
+        const list = [...customGroupList(prefs, roomId, group)]
+        const index = list.findIndex((item) => item.id === normalized.id)
+        if (index >= 0) list[index] = normalized
+        else list.push(normalized)
+        updateCustomRules(roomId, group, list)
+        closeTool()
+      })
+      body.append(field('规则名称', nameInput), field('规则类型', typeSelect), scriptWrap, commandWrap, msg, dom('div', { className: 'dwb-btnRow' }, save, cancel))
+      try { nameInput.focus() } catch (error) {}
+    }
+
+    // --- tabs ----------------------------------------------------------------------------------
+    function renderTabs(snapshot) {
+      const prefs = snapshot.prefs
+      const list = rooms.list()
+      const enabledId = prefs.source
+      const sig = activeTab + '|' + enabledId + '|' + workspaceLoaded + '|' + workspaceError + '|' + list.map((room) => room.id + '=' + roomLabel(room)).join('|')
+      if (sig === tabSig) return
+      tabSig = sig
+      tabsBar.textContent = ''
+      const addTab = (id, label, title, badge, badgeTitle) => {
+        const active = activeTab === id
+        const btn = dom('button', { type: 'button', className: 'dwb-tab' + (active ? ' is-active' : '') + (badge ? ' is-enabled' : ''), role: 'tab', 'aria-selected': active ? 'true' : 'false', title: title || label, text: label })
+        if (badge) btn.appendChild(dom('span', { className: 'dwb-tabBadge', text: badge, title: badgeTitle || badge }))
+        btn.addEventListener('click', () => {
+          if (id === 'general') { activeTab = 'general'; render(engine.getSnapshot()); return }
+          if (activeTab === id && prefs.source === id) return
+          activeTab = id
+          switchActiveRoom(id)
+        })
+        tabsBar.appendChild(btn)
+      }
+      addTab('general', '总则', '全局设置与当前启用的伴工室')
+      for (const room of list) {
+        const isActive = room.id === enabledId
+        addTab(room.id, roomLabel(room), roomDesc(room) || roomLabel(room), isActive ? (prefs.enabled ? '启用中' : '当前') : '', isActive ? (prefs.enabled ? '当前启用中的伴工室' : '已选为当前伴工室；打开总开关后启用') : '点击切换并启用这个伴工室')
+      }
+      const importBtn = dom('button', { type: 'button', className: 'dwb-tab dwb-tabTool', text: '＋ 导入伴工室', title: '导入 zip 压缩包、房间文件夹或 room.json' })
+      importBtn.addEventListener('click', () => openImportEditor())
+      tabsBar.append(importBtn)
+    }
+
+    // --- 总则：全局设置 + 当前启用的伴工室 ------------------------------------------------
+    function buildGeneralPane() {
+      const wrap = dom('div', { className: 'dwb-generalPane' })
+      const bind = {}
+      const fieldId = (key) => 'dwb-' + variant + '-g-' + key
+      const rootLine = dom('p', { className: 'dwb-kicker' })
+      wrap.appendChild(rootLine)
+      // Explicit active-room selector. Editing a room tab still activates that room, but simply
+      // visiting 总则 never changes the active room; this dropdown makes that state obvious.
+      const roomSelect = document.createElement('select')
+      roomSelect.className = 'dwb-select'; roomSelect.id = fieldId('source')
+      roomSelect.addEventListener('change', () => {
+        const id = roomSelect.value
+        if (!id || !rooms.has(id)) return
+        switchActiveRoom(id)
+      })
+      bind.source = roomSelect
+      const roomRow = dom('div', { className: 'dwb-row' },
+        dom('div', { className: 'dwb-rowText' },
+          dom('label', { className: 'dwb-rowLabel', htmlFor: roomSelect.id, text: '当前启用的伴工室' }),
+          dom('span', { className: 'dwb-rowDesc', text: '选择一个伴工室作为当前生效者：浮到顶层、自动连播和 Ctrl+Alt+D 都用它。标签右上角有「当前」或「启用中」标记；仅点开总则不会改选。' })),
+        dom('div', { className: 'dwb-inline' }, roomSelect))
+      function toggleRow(prefKey, label, desc) {
+        const input = document.createElement('input')
+        input.type = 'checkbox'; input.className = 'dwb-check'; input.id = fieldId(prefKey); input.setAttribute('role', 'switch')
+        input.addEventListener('change', () => { engine.setPrefs({ [prefKey]: input.checked }) })
+        bind[prefKey] = input
+        return dom('div', { className: 'dwb-row' },
+          dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', htmlFor: input.id, text: label }), desc ? dom('span', { className: 'dwb-rowDesc', text: desc }) : null),
+          dom('label', { className: 'dwb-switch' }, input, dom('span', { className: 'dwb-slider' })))
+      }
+      const enableNote = dom('div', { className: 'dwb-warning' })
+      wrap.appendChild(dom('div', { className: 'dwb-section dwb-firstSection' },
+        dom('h3', { className: 'dwb-sectionTitle', text: '总则 · 全局开关' }),
+        roomRow,
+        toggleRow('enabled', '来一趟伴工室', '打开后按规则运行当前伴工室，并触发「打开总开关时」规则；关闭会暂停并释放网页层，终止本插件为规则启动的进程。没有伴工室配置时总开关不可打开。'),
+        toggleRow('autoSwitch', '干活时自动进入', '当前正在看的对话真正开始干活时，自动把当前伴工室浮到会话层上方；等待你处理、完成或出错时自动回到会话层。'),
+        toggleRow('dnd', '专注模式', '临时关闭自动切层，手动撤销可用快捷键切换。'),
+        enableNote))
+
+      const range = document.createElement('input')
+      range.type = 'range'; range.className = 'dwb-range'; range.id = fieldId('opacity')
+      range.min = String(OPACITY_MIN); range.max = String(OPACITY_MAX); range.step = '0.05'
+      range.addEventListener('input', () => { engine.setPrefs({ sessionOpacity: Number(range.value) }) })
+      const opacityValue = dom('span', { className: 'dwb-value' })
+      wrap.appendChild(dom('div', { className: 'dwb-section' },
+        dom('h3', { className: 'dwb-sectionTitle', text: '总则 · 外观与快捷键' }),
+        dom('div', { className: 'dwb-row' },
+          dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', htmlFor: range.id, text: '会话层不透明度' }), dom('span', { className: 'dwb-rowDesc', text: '只在会话层盖在伴工室上面时生效。调的是主区域背景，文字、输入框、菜单不会变淡。' })),
+          dom('div', { className: 'dwb-inline' }, range, opacityValue)),
+        dom('div', { className: 'dwb-row' },
+          dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: '切换层快捷键' }), dom('span', { className: 'dwb-rowDesc', text: '在会话层与当前伴工室之间手动切换；在伴工室页面里也能用。' })),
+          dom('div', { className: 'dwb-inline' }, dom('span', { className: 'dwb-kbd', text: 'Ctrl+Alt+D' })))))
+
+      const backBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('settings.back') })
+      const reloadBtn = dom('button', { type: 'button', className: 'dwb-btn', text: t('settings.reload') })
+      backBtn.addEventListener('click', () => runtimeActions.back())
+      reloadBtn.addEventListener('click', () => runtimeActions.reload())
+      bind.backBtn = backBtn; bind.reloadBtn = reloadBtn
+      wrap.appendChild(dom('div', { className: 'dwb-section' },
+        dom('h3', { className: 'dwb-sectionTitle', text: '当前伴工室 · 操作' }),
+        dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: t('settings.back') }), dom('span', { className: 'dwb-rowDesc', text: t('settings.backDesc') })), dom('div', { className: 'dwb-inline' }, backBtn)),
+        dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: t('settings.reload') })), dom('div', { className: 'dwb-inline' }, reloadBtn))))
+      wrap.appendChild(dom('p', { className: 'dwb-foot', text: '所有配置只写入当前 DSH profile 的 .dsh-coffice 文件夹：settings.json 是总则，rooms/<id>/room.json 是一个伴工室（含规则和资源），不使用浏览器 localStorage。网页登录由页面自己处理，登录态只在本次 DSH 运行期间保留。窗口最小化或隐藏时无条件暂停。' }))
+
+      return {
+        el: wrap,
+        update(snapshot) {
+          const prefs = snapshot.prefs
+          const list = rooms.list()
+          const hasRooms = list.length > 0
+          const sig = list.map((room) => room.id + '=' + roomLabel(room)).join('|')
+          if (roomSelect.dataset.sig !== sig) {
+            roomSelect.textContent = ''
+            if (!hasRooms) roomSelect.appendChild(dom('option', { value: '', text: '（还没有伴工室）' }))
+            for (const room of list) roomSelect.appendChild(dom('option', { value: room.id, text: roomLabel(room) }))
+            roomSelect.dataset.sig = sig
+          }
+          const selected = list.some((room) => room.id === prefs.source) ? prefs.source : (hasRooms ? list[0].id : '')
+          if (roomSelect.value !== selected) roomSelect.value = selected
+          const loaded = workspaceLoaded
+          const canEnable = supported && loaded && !workspaceError && hasRooms
+          bind.enabled.checked = prefs.enabled === true
+          bind.enabled.disabled = !canEnable
+          bind.autoSwitch.checked = prefs.autoSwitch === true; bind.autoSwitch.disabled = !supported
+          bind.dnd.checked = prefs.dnd === true; bind.dnd.disabled = !supported
+          bind.source.disabled = !supported || !loaded || !hasRooms
+          enableNote.hidden = !(supported && loaded && !hasRooms) && !workspaceError
+          enableNote.textContent = workspaceError ? ('读取伴工室配置失败：' + workspaceError + '。这里不会回退到 localStorage；请检查 profile 目录或重新导入。') : (loaded && !hasRooms ? '还没有伴工室配置。请点上方「＋ 导入伴工室」，导入一个伴工室 zip 压缩包或房间文件夹后，总开关才可以打开。' : '')
+          rootLine.textContent = workspaceRoot ? ('配置文件目录：' + workspaceRoot) : (workspaceLoading ? '正在读取伴工室配置文件…' : '')
+          range.disabled = !supported || !loaded
+          range.value = String(prefs.sessionOpacity)
+          opacityValue.textContent = Math.round(prefs.sessionOpacity * 100) + '%'
+          bind.reloadBtn.disabled = !(supported && prefs.enabled)
+        },
+      }
+    }
+
+    // --- 伴工室页：房间信息 + 五类伴工规则 + 资源 ----------------------------------------------
+    const CATEGORY_META = [
+      ['working', '干活时', '当前对话真正开始干活时触发。适合开工开演、准备环境。'],
+      ['after', '结束后', '当前这一轮干活结束（完成或出错）时触发。适合收工暂停、清理现场。'],
+      ['returnSession', '回到会话后', '伴工室从顶层退回会话层时触发。适合手动回会话后继续播放或恢复页面状态。'],
+      ['basic', '基本规则', '总开关为开时生效，像篡改猴一样挂在伴工室页面上：每次页面加载后运行这里的脚本；命令类规则只在总开关打开时运行一次。'],
+      ['switchOn', '打开总开关时', '总开关从关到开时触发一次。适合运行脚本或常驻本机命令（例如启动一个服务）；等待你确认后才执行命令。'],
+    ]
+
+    function buildRoomPane(roomId) {
+      const wrap = dom('div', { className: 'dwb-roomPane' })
+      const ui = { rules: [], groups: {} }
+      const room = rooms.get(roomId)
+      if (!room) return { el: dom('p', { className: 'dwb-sub', text: '伴工室不存在。' }), update() {}, dispose() {} }
+      const actions = dom('div', { className: 'dwb-btnRow' })
+      const editBtn = dom('button', { type: 'button', className: 'dwb-btn', text: '编辑名称和链接' })
+      editBtn.addEventListener('click', () => openRoomEditor(room))
+      const exportBtn = dom('button', { type: 'button', className: 'dwb-btn', text: '导出 .zip' })
+      exportBtn.addEventListener('click', () => openExportEditor(roomId))
+      const removeBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnDanger', text: '删除伴工室' })
+      removeBtn.addEventListener('click', () => {
+        if (!confirmAction('删除伴工室「' + roomLabel(room) + '」？它的 room.json、规则和资源文件会一并从磁盘移除，本插件为它启动的服务会被终止。')) return
+        const prefs = engine.getSnapshot().prefs
+        const nextRooms = (prefs.userRooms || []).filter((item) => item.id !== roomId)
+        const nextRules = { ...(prefs.customRules || {}) }
+        delete nextRules[roomId]
+        const nextSource = prefs.source === roomId ? (nextRooms[0] ? nextRooms[0].id : '') : prefs.source
+        activeTab = nextSource || 'general'
+        const nextGroups = nextSource ? ((nextRooms.find((item) => item.id === nextSource) || {}).ruleGroups || DEFAULT_RULE_GROUPS) : DEFAULT_RULE_GROUPS
+        engine.setPrefs({ userRooms: nextRooms, customRules: nextRules, source: nextSource, ruleGroups: nextGroups, enabled: nextRooms.length > 0 && prefs.enabled })
+      })
+      actions.append(editBtn, exportBtn, removeBtn)
+      wrap.appendChild(dom('div', { className: 'dwb-roomHead' },
+        dom('div', null,
+          dom('h2', { className: 'dwb-roomTitle', text: roomLabel(room) }),
+          dom('p', { className: 'dwb-sub', text: roomDesc(room) || ('网页：' + room.url) })),
+        actions))
+      wrap.appendChild(dom('p', { className: 'dwb-kicker', text: '用户伴工室 · rooms/' + room.id + '/room.json · 点这个标签即启用' }))
+
+      for (const [group, title, desc] of CATEGORY_META) {
+        const section = dom('section', { className: 'dwb-ruleGroup', dataset: { group } })
+        const groupSwitch = document.createElement('input')
+        groupSwitch.type = 'checkbox'; groupSwitch.className = 'dwb-check'; groupSwitch.id = 'dwb-' + variant + '-' + roomId + '-group-' + group
+        groupSwitch.setAttribute('role', 'switch')
+        groupSwitch.addEventListener('change', () => { setActiveGroup(group, groupSwitch.checked) })
+        ui.groups[group] = groupSwitch
+        section.appendChild(dom('div', { className: 'dwb-groupHead' },
+          dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-groupTitle', htmlFor: groupSwitch.id, text: title }), dom('span', { className: 'dwb-rowDesc', text: desc })),
+          dom('label', { className: 'dwb-switch' }, groupSwitch, dom('span', { className: 'dwb-slider' }))))
+
+        for (const rule of customGroupList(engine.getSnapshot().prefs, roomId, group)) {
+          const enabled = document.createElement('input')
+          enabled.type = 'checkbox'; enabled.className = 'dwb-check'; enabled.id = 'dwb-' + variant + '-' + roomId + '-' + group + '-' + rule.id
+          enabled.setAttribute('role', 'switch')
+          enabled.addEventListener('change', () => {
+            const prefs = engine.getSnapshot().prefs
+            const list = customGroupList(prefs, roomId, group).map((item) => item.id === rule.id ? { ...item, enabled: enabled.checked } : item)
+            updateCustomRules(roomId, group, list)
+          })
+          const editRule = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '编辑' })
+          editRule.addEventListener('click', () => openRuleEditor(roomId, group, rule))
+          const delBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '删除' })
+          delBtn.addEventListener('click', () => {
+            if (!confirmAction('删除规则「' + rule.name + '」？')) return
+            const prefs = engine.getSnapshot().prefs
+            updateCustomRules(roomId, group, customGroupList(prefs, roomId, group).filter((item) => item.id !== rule.id))
+          })
+          const kind = rule.type === 'command' ? (rule.service ? '命令 · 服务' : '命令 · 一次性') : '网页脚本'
+          const preview = rule.type === 'command' ? rule.command : (rule.source.split('\n').find((line) => line.trim().length > 0) || '').trim()
+          section.appendChild(dom('div', { className: 'dwb-ruleCard' },
+            dom('div', { className: 'dwb-ruleCardHead' },
+              dom('label', { className: 'dwb-usSwitch' }, enabled, dom('span', { className: 'dwb-slider' })),
+              dom('span', { className: 'dwb-ruleName', text: rule.name }),
+              dom('span', { className: 'dwb-pill' + (rule.type === 'command' ? ' dwb-pillWarn' : ''), text: kind }),
+              dom('span', { className: 'dwb-ruleSpacer' }), editRule, delBtn),
+            dom('code', { className: 'dwb-rulePreview', text: preview.slice(0, 180) })))
+          ui.rules.push({ roomId, group, id: rule.id, enabled })
+        }
+        const addBtn = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-addRule', text: '＋ 在此类添加规则' })
+        addBtn.addEventListener('click', () => openRuleEditor(roomId, group, null))
+        section.appendChild(dom('div', { className: 'dwb-btnRow' }, addBtn))
+        wrap.appendChild(section)
+      }
+
+      const resSection = dom('section', { className: 'dwb-ruleGroup' })
+      resSection.appendChild(dom('div', { className: 'dwb-groupHead' },
+        dom('div', { className: 'dwb-rowText' },
+          dom('div', { className: 'dwb-groupTitle', text: '资源文件（resources/）' }),
+          dom('span', { className: 'dwb-rowDesc', text: '本房间的 JS / JSON / 文本资源放在 resources/ 目录，用 // @require ./resources/文件名 引入；也可以直接 // @require https://… 引用远程链接，Host 会下载缓存到 .dsh-coffice/.cache 并内联。本地文件与 room.json 一起被导入、导出和保存。' }))))
+      const resources = room.resources || {}
+      const keys = Object.keys(resources).sort()
+      if (keys.length === 0) resSection.appendChild(dom('p', { className: 'dwb-sub', text: '还没有资源文件。' }))
+      for (const key of keys) {
+        const area = makeTextArea(resources[key])
+        area.classList.add('dwb-usCode')
+        area.setAttribute('aria-label', '资源 ' + key)
+        area.addEventListener('change', () => {
+          const prefs = engine.getSnapshot().prefs
+          const own = (prefs.userRooms || []).find((item) => item.id === roomId)
+          if (!own) return
+          setActiveResources({ ...(own.resources || {}), [key]: area.value })
+        })
+        const removeRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-btnDanger', text: '删除文件' })
+        removeRes.addEventListener('click', () => {
+          if (!confirmAction('删除资源文件 ' + key + '？')) return
+          const prefs = engine.getSnapshot().prefs
+          const own = (prefs.userRooms || []).find((item) => item.id === roomId)
+          if (!own) return
+          const next = { ...(own.resources || {}) }; delete next[key]
+          setActiveResources(next)
+        })
+        resSection.appendChild(dom('div', { className: 'dwb-ruleCard' },
+          dom('div', { className: 'dwb-ruleCardHead' },
+            dom('code', { className: 'dwb-ruleName', text: key }), dom('span', { className: 'dwb-ruleSpacer' }), removeRes),
+          area))
+      }
+      const addRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-addRule', text: '＋ 添加资源文件' })
+      addRes.addEventListener('click', () => openResourceEditor(roomId))
+      resSection.appendChild(dom('div', { className: 'dwb-btnRow' }, addRes))
+      wrap.appendChild(resSection)
+      wrap.appendChild(dom('p', { className: 'dwb-foot', text: '这个伴工室完全来自 .dsh-coffice/rooms/' + roomId + '/。上面每一类规则都可以单独开关、编辑和删除；抖音也和其他伴工室一样没有特权。保存更改会写回对应文件；停止服务或删除房间时会结束本插件为规则启动的进程。' }))
+
+      return {
+        el: wrap,
+        update(snapshot) {
+          const prefs = snapshot.prefs
+          const active = prefs.source === roomId
+          const own = (prefs.userRooms || []).find((item) => item.id === roomId)
+          const groups = own && own.ruleGroups ? own.ruleGroups : DEFAULT_RULE_GROUPS
+          for (const [group, input] of Object.entries(ui.groups)) {
+            input.checked = groups[group] !== false
+            input.disabled = !supported || !active
+          }
+          for (const item of ui.rules) {
+            const groupOn = groups[item.group] !== false
+            const found = customGroupList(prefs, roomId, item.group).find((rule) => rule.id === item.id)
+            item.enabled.checked = found ? found.enabled !== false : true
+            item.enabled.disabled = !supported || !active || !groupOn
+          }
+        },
+      }
+    }
+
+    // --- pane switch + periodic value sync ------------------------------------------------------
+    function paneSignature(prefs, tab) {
+      if (tab === 'general') return 'general|' + rooms.list().map((room) => room.id + '=' + roomLabel(room)).join('|') + '|' + workspaceLoaded + '|' + workspaceError + '|' + workspaceRoot
+      const rules = prefs.customRules && prefs.customRules[tab] || {}
+      const room = rooms.get(tab)
+      return JSON.stringify({ tab, rules: RULE_GROUPS.map((group) => (rules[group] || []).map((rule) => [rule.id, rule.type, rule.name, rule.source, rule.command, rule.service, rule.enabled])), resources: room ? Object.keys(room.resources || {}).sort() : [], roomLabel: roomLabel(room), desc: roomDesc(room), url: room && room.url, loaded: workspaceLoaded })
+    }
 
     function render(snapshot) {
       const info = statusInfo(snapshot, supported)
       statusBar.dataset.tone = info.tone
       statusText.textContent = info.text
       const prefs = snapshot.prefs
-      for (const key of ['enabled', 'autoSwitch', 'autoPlay', 'autoPauseOnDone', 'keepPlayingInSession', 'autoMute', 'dnd']) {
-        const input = ui[key]
-        input.checked = prefs[key] === true
-        input.disabled = !supported
-      }
-      range.disabled = !supported
-      range.value = String(prefs.sessionOpacity)
-      opacityValue.textContent = Math.round(prefs.sessionOpacity * 100) + '%'
-      rebuildRoomOptions(prefs)
-      select.disabled = !supported
-      select.value = prefs.source
-      urlWrap.hidden = prefs.source !== 'custom'
-      const activeRoom = rooms.get(prefs.source) || null
-      const nextRulesSig = activeRoom ? activeRoom.id + '|' + JSON.stringify(activeRoom.rules || []) : ''
-      if (nextRulesSig !== roomRulesSig) {
-        roomRulesSig = nextRulesSig
-        rebuildRoomRules(activeRoom)
-      }
-      if (activeRoom) {
-        const storedRules = prefs.roomRules && prefs.roomRules[activeRoom.id]
-        for (const item of ruleControls) {
-          const value = getRoomRuleValue(activeRoom, storedRules, item.field)
-          if (item.field.type === 'toggle') item.control.checked = value === true
-          else if (document.activeElement !== item.control) item.control.value = String(value)
-          item.control.disabled = !supported
+      if (activeTab !== 'general' && activeTab !== prefs.source) activeTab = defaultRoomId(prefs)
+      if (activeTab !== 'general' && !rooms.has(activeTab)) activeTab = defaultRoomId(prefs)
+      renderTabs(snapshot)
+      const nextSig = paneSignature(prefs, activeTab)
+      if (nextSig !== paneSig || !paneEl) {
+        if (paneDispose) { try { paneDispose() } catch (error) {} paneDispose = null }
+        paneHost.textContent = ''
+        paneSig = nextSig
+        if (activeTab === 'general') {
+          const built = buildGeneralPane()
+          paneEl = built.el; paneUpdate = built.update; paneDispose = built.dispose || null
+        } else {
+          const built = buildRoomPane(activeTab)
+          paneEl = built.el; paneUpdate = built.update; paneDispose = built.dispose || null
         }
+        paneHost.appendChild(paneEl)
       }
-      renderUserscripts(prefs)
-      const active = document.activeElement
-      if (active !== urlInput) {
-        urlDraft = prefs.customUrl
-        urlInput.value = urlDraft
-        showUrlMessage()
-      }
-      reloadBtn.disabled = !(supported && prefs.enabled)
+      if (paneUpdate) { try { paneUpdate(snapshot) } catch (error) { console.warn('[dsh-coffice] settings update failed', error) } }
     }
 
     const off = engine.subscribe(render)
-    const offRooms = rooms.subscribe(() => {
-      roomOptionsSig = ''
-      roomRulesSig = ''
-      render(engine.getSnapshot())
-    })
+    const offRooms = rooms.subscribe(() => { tabSig = ''; paneSig = ''; render(engine.getSnapshot()) })
     render(engine.getSnapshot())
 
     return () => {
+      closeTool()
       try { off() } catch (error) {}
       try { offRooms() } catch (error) {}
+      if (paneDispose) { try { paneDispose() } catch (error) {} }
       try { form.remove() } catch (error) {}
     }
   }
@@ -780,6 +1173,9 @@ function setupRuntime(ctx) {
     if (dialogOpen) return
     dialogOpen = true
     dialog.hidden = false
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    dialog.setAttribute('aria-label', t('panel.settings'))
     dialogBody.textContent = ''
     dialogDispose = mountSettingsForm(dialogBody, 'dialog')
     try { closeBtn.focus() } catch (error) {}
@@ -789,6 +1185,9 @@ function setupRuntime(ctx) {
     if (!dialogOpen) return
     dialogOpen = false
     dialog.hidden = true
+    dialog.removeAttribute('role')
+    dialog.removeAttribute('aria-modal')
+    dialog.removeAttribute('aria-label')
     if (dialogDispose) { try { dialogDispose() } catch (error) {} dialogDispose = null }
     try { dialogBody.textContent = '' } catch (error) {}
   }
@@ -962,7 +1361,16 @@ function setupRuntime(ctx) {
       lastPlaySig = ''
       engine.setHealth({ loading: false, error: null, playing: false, muted: null })
       installGuestShortcut(thisHost)
-      injectUserscripts(thisHost)
+      const live = engine.getSnapshot()
+      let loadedUrl = ''
+      try { loadedUrl = String(thisHost.webview.getURL() || '') } catch (error) {}
+      if (/^https?:/i.test(loadedUrl)) {
+        runScriptRules(live, 'basic')
+        if (pendingRuleGroups.has('switchOn')) {
+          pendingRuleGroups.delete('switchOn')
+          runScriptRules(live, 'switchOn')
+        }
+      }
       runRoomHook(thisHost, 'onLoad')
       syncPlayback(true)
     })
@@ -978,7 +1386,6 @@ function setupRuntime(ctx) {
       thisHost.pauseInFlight = false
       lastPlaySig = ''
       lastPlayTry = 0
-      thisHost.gmToken = ''
     })
 
     on('did-fail-load', (event) => {
@@ -1022,10 +1429,6 @@ function setupRuntime(ctx) {
       const text = event && typeof event.message === 'string'
         ? event.message
         : (typeof message === 'string' ? message : '')
-      if (thisHost.gmToken) {
-        const payload = parseGmMessage(text, thisHost.gmToken)
-        if (payload) { applyGmPayload(payload); return }
-      }
       if (text !== SHORTCUT_TOKEN) return
       if (supported) handleToggle()
     })
@@ -1054,51 +1457,6 @@ function setupRuntime(ctx) {
     } catch (error) {}
   }
 
-  function applyGmPayload(payload) {
-    try {
-      const snapshot = engine.getSnapshot()
-      const list = snapshot.prefs.userscripts || []
-      if (typeof payload.key !== 'string' || !payload.key) return
-      if (!list.some((item) => item.id === payload.scriptId)) return
-      const values = gmValuesFor(gmStore, payload.scriptId)
-      if (payload.op === 'set') {
-        const raw = JSON.stringify(payload.value)
-        if (raw === undefined || raw.length > 100000) return
-        values[payload.key] = JSON.parse(raw)
-      } else if (payload.op === 'delete') {
-        delete values[payload.key]
-      } else return
-      gmStore = normalizeGmStore({ ...gmStore, [payload.scriptId]: values })
-      saveGmStore()
-    } catch (error) {}
-  }
-
-  function injectUserscripts(thisHost) {
-    if (!thisHost || host !== thisHost || thisHost.disposed || !thisHost.webview) return
-    const snapshot = engine.getSnapshot()
-    let url = snapshot.url
-    try {
-      const current = typeof thisHost.webview.getURL === 'function' ? thisHost.webview.getURL() : ''
-      if (typeof current === 'string' && /^https?:\/\//i.test(current)) url = current
-    } catch (error) {}
-    if (!url) return
-    let matches = []
-    try { matches = userscriptsForUrl(snapshot.prefs.userscripts, url) } catch (error) { matches = [] }
-    const token = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
-    thisHost.gmToken = matches.length > 0 ? token : ''
-    for (const match of matches) {
-      try {
-        const code = buildUserscriptBootstrap({
-          record: match.record,
-          meta: match.meta,
-          values: gmValuesFor(gmStore, match.record.id),
-          token,
-        })
-        Promise.resolve(thisHost.webview.executeJavaScript(code, true)).catch(() => {})
-      } catch (error) {}
-    }
-  }
-
   function runRoomHook(thisHost, hook, snapshot) {
     if (!thisHost || host !== thisHost || thisHost.disposed || !thisHost.webview) return
     const code = roomScript(snapshot || engine.getSnapshot(), hook)
@@ -1112,7 +1470,6 @@ function setupRuntime(ctx) {
       lease: null, webview: null, ac: new AbortController(), offOpen: null,
       ready: false, loaded: false, retryCount: 0, retryTimer: null, loadTimer: null,
       playInFlight: false, pauseInFlight: false, disposed: false, urlApplied: null, opToken: 0,
-      gmToken: '',
     }
     host = thisHost
     engine.setHealth({ loading: true, error: null, hint: null, playing: false, muted: null })
@@ -1300,11 +1657,151 @@ function setupRuntime(ctx) {
     gear.setAttribute('aria-label', t('panel.openSettings'))
   }
 
+  // --- 伴工规则：网页脚本与本机命令的触发 ----------------------------------------------------
+  // 规则保存在 prefs.customRules[roomId][group]。网页脚本直接注入当前伴工室；命令走 DSH
+  // 同源 Host 接口 /dsh-coffice/command，并且每次都由用户明确确认后才执行。
+  function hostRequest(path, payload) {
+    try {
+      if (typeof fetch !== 'function') return Promise.resolve(null)
+      return Promise.resolve(fetch('/dsh-coffice' + path, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      })).then((response) => (response && typeof response.json === 'function' ? response.json() : null)).catch(() => null)
+    } catch (error) { return Promise.resolve(null) }
+  }
+
+  function stopAllCommands() {
+    startedCommandIds.clear()
+    try { Promise.resolve(hostRequest('/stop-all', {})).catch(() => {}) } catch (error) {}
+  }
+
+  function commandRuleActive(prefs, key) {
+    if (!prefs || !prefs.enabled) return false
+    const separator = key.indexOf(':')
+    if (separator <= 0) return false
+    const roomId = key.slice(0, separator)
+    const ruleId = key.slice(separator + 1)
+    for (const group of RULE_GROUPS) {
+      if (!ruleGroupEnabled(prefs, group)) continue
+      if (customGroupList(prefs, roomId, group).some((rule) => rule.id === ruleId && rule.enabled !== false && rule.type === 'command')) return true
+    }
+    return false
+  }
+
+  function syncStartedCommands(prefs) {
+    for (const key of Array.from(startedCommandIds)) {
+      if (commandRuleActive(prefs, key)) continue
+      startedCommandIds.delete(key)
+      try { Promise.resolve(hostRequest('/stop', { id: key })).catch(() => {}) } catch (error) {}
+    }
+  }
+
+  async function runRuleScript(rule, snapshot, group) {
+    const thisHost = host
+    if (!supported || !thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
+    const roomId = snapshot.prefs.source
+    const room = (snapshot.prefs.userRooms || []).find((item) => item.id === roomId)
+    // Remote @require URLs are downloaded by the Host (not the sandboxed guest), cached under
+    // the profile and then inlined exactly like local resources. The guest needs no CORS access.
+    const remoteResources = {}
+    const remoteRefs = parseRuleRequires(rule.source).filter((ref) => /^https?:\/\//i.test(ref))
+    for (const url of remoteRefs) {
+      const response = await hostRequest('/resource/fetch', { url })
+      if (response && response.ok === true && typeof response.content === 'string') {
+        remoteResources[url] = response.content
+      } else {
+        try { console.warn('[dsh-coffice] 规则「' + rule.name + '」的远程资源无法加载：' + url + (response && response.error ? ' — ' + response.error : '')) } catch (error) {}
+      }
+    }
+    if (disposed || host !== thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
+    if (engine.getSnapshot().prefs !== snapshot.prefs || !snapshot.prefs.enabled) return
+    const resolved = resolveRuleResources(rule.source, room ? room.resources || {} : {}, remoteResources)
+    if (!resolved.ok) {
+      try { console.warn('[dsh-coffice] 规则「' + rule.name + '」的资源无法解析：' + resolved.error) } catch (error) {}
+      return
+    }
+    const context = { room: room ? { id: room.id, label: room.label, url: room.url } : { id: roomId }, group, phase: snapshot.phase, position: snapshot.position, url: snapshot.url || '', title: room ? room.label : '' }
+    const code = buildRuleScript(resolved.code, context)
+    try {
+      const pending = thisHost.webview.executeJavaScript(code, true)
+      Promise.resolve(pending).then((raw) => {
+        const result = parseResult(raw)
+        if (result && result.ok === false) { try { console.warn('[dsh-coffice] rule script failed: ' + rule.name + ' — ' + result.error) } catch (ignored) {} return }
+        const effects = result && result.effects && typeof result.effects === 'object' ? result.effects : {}
+        let changed = false
+        if (effects.intent === 'play' || effects.intent === 'pause') changed = engine.setRulePlayback(effects.intent, effects.muted) || changed
+        if (typeof effects.autoContinue === 'boolean') { ruleAutoContinue = effects.autoContinue; lastPlaySig = ''; changed = true }
+        if (changed) syncPlayback(true)
+      }).catch((error) => { try { console.warn('[dsh-coffice] rule script failed: ' + rule.name, error) } catch (ignored) {} })
+    } catch (error) {}
+  }
+
+  function startCommandRule(roomId, rule) {
+    if (!supported || typeof window === 'undefined' || typeof window.confirm !== 'function') return
+    const mode = rule.service === true ? '常驻服务：总开关关闭、规则停用或插件卸载时，本插件会终止它。' : '一次性命令。'
+    const message = '伴工规则「' + rule.name + '」请求运行本机命令\n（' + mode + '）\n\n' + rule.command
+      + '\n\n这条命令将以你的 Windows 账户权限运行。请只允许你信任的命令。\n选择“确定”立即执行；选择“取消”则不执行。'
+    let approved = false
+    try { approved = window.confirm(message) === true } catch (error) { approved = false }
+    if (!approved) return
+    const key = roomId + ':' + rule.id
+    startedCommandIds.add(key)
+    Promise.resolve(hostRequest('/command', { id: key, command: rule.command, service: rule.service === true })).then((response) => {
+      if (response && response.ok === true) return
+      startedCommandIds.delete(key)
+      try { console.warn('[dsh-coffice] 命令规则未启动（Host 不可用或命令启动失败）', rule.name, response) } catch (ignore) {}
+    }).catch(() => { startedCommandIds.delete(key) })
+  }
+
+  function runCommandRules(snapshot, group) {
+    if (!supported || !snapshot.enabled || !ruleGroupEnabled(snapshot.prefs, group)) return
+    const roomId = snapshot.prefs.source
+    for (const rule of customGroupList(snapshot.prefs, roomId, group)) {
+      if (rule.enabled !== false && rule.type === 'command') startCommandRule(roomId, rule)
+    }
+  }
+
+  function runScriptRules(snapshot, group) {
+    if (!snapshot.enabled || !ruleGroupEnabled(snapshot.prefs, group)) return
+    const roomId = snapshot.prefs.source
+    for (const rule of customGroupList(snapshot.prefs, roomId, group)) {
+      if (rule.enabled !== false && rule.type === 'script') runRuleScript(rule, snapshot, group)
+    }
+  }
+
+  function triggerCategory(snapshot, group) {
+    if (!supported || !snapshot.enabled || !ruleGroupEnabled(snapshot.prefs, group)) return
+    const roomId = snapshot.prefs.source
+    for (const rule of customGroupList(snapshot.prefs, roomId, group)) {
+      if (rule.enabled === false) continue
+      if (rule.type === 'command') startCommandRule(roomId, rule)
+      else runRuleScript(rule, snapshot, group)
+    }
+  }
+
   function onSnapshot(snapshot) {
     if (disposed) return
+    // 新建/导入的伴工室先同步进 registry，再重新发布一次快照（URL、房间名此时才齐全）。
+    if (syncRooms(snapshot.prefs)) {
+      if (!rooms.has(snapshot.prefs.source)) {
+        const fallbackRoom = rooms.list()[0]
+        if (fallbackRoom) { engine.setPrefs({ source: fallbackRoom.id }); return }
+      }
+      engine.setPrefs({})
+      return
+    }
+    const previousPrefs = lastPrefs
+    const previousPhase = lastRulePhase
+    const previousLayer = lastLayerPosition
+    const previousEnabled = wasEnabled
+    wasEnabled = snapshot.enabled
+    if (previousEnabled && !snapshot.enabled) stopAllCommands()
     if (snapshot.prefs !== lastPrefs) {
       lastPrefs = snapshot.prefs
-      savePrefs(storage, snapshot.prefs)
+      schedulePersist()
+      syncStartedCommands(snapshot.prefs)
     }
     updateChrome(snapshot)
     const layerPosition = supported && snapshot.enabled ? snapshot.position : 'session'
@@ -1325,10 +1822,35 @@ function setupRuntime(ctx) {
       }
       syncPlayback(false)
     }
+
+    if (supported && snapshot.enabled) {
+      const enabledNow = !previousEnabled && snapshot.enabled
+      const basicNow = previousPrefs ? (!ruleGroupEnabled(previousPrefs, 'basic') && ruleGroupEnabled(snapshot.prefs, 'basic')) : false
+      // 总开关打开时：switchOn 规则触发一次；基本规则的命令也在此刻逐条确认。
+      if (enabledNow) {
+        pendingRuleGroups.add('switchOn')
+        runCommandRules(snapshot, 'switchOn')
+      }
+      if (enabledNow || basicNow) runCommandRules(snapshot, 'basic')
+      // 基本脚本在总开关打开后的每个页面加载时运行；运行中启用该分类也立即补跑。
+      if (basicNow) runScriptRules(snapshot, 'basic')
+      if (previousPrefs) {
+        // 干活时：进入 video 层且对话处于 running（包括完成自动切层或手动切到已浮起的层）。
+        if (snapshot.phase === 'running' && layerPosition === 'video' && !(previousPhase === 'running' && previousLayer === 'video')) triggerCategory(snapshot, 'working')
+        // 结束后：一轮 running/waiting 结束为 done 或 error 时。
+        if ((previousPhase === 'running' || previousPhase === 'waiting') && (snapshot.phase === 'done' || snapshot.phase === 'error')) triggerCategory(snapshot, 'after')
+        // 回到会话后：视频层从最上面退回到会话层时（不含关总开关的退场，因为那时 enabled 已为 false）。
+        if (previousLayer === 'video' && layerPosition === 'session') triggerCategory(snapshot, 'returnSession')
+      }
+    }
+    lastRulePhase = snapshot.phase
   }
 
   const unsubscribe = engine.subscribe(onSnapshot)
+  const unsubPersist = engine.subscribe(schedulePersist)
   onSnapshot(engine.getSnapshot())
+  // 配置在 profile 的 .dsh-coffice 目录；没有配置文件时 engine 始终处于关闭态。
+  void loadWorkspace()
 
   let stopProbe = null
   function dispose() {
@@ -1337,6 +1859,9 @@ function setupRuntime(ctx) {
     pendingSessionPinFor = null
     if (typeof stopProbe === 'function') { try { stopProbe() } catch (error) {} stopProbe = null }
     try { unsubscribe() } catch (error) {}
+    try { unsubPersist() } catch (error) {}
+    if (saveTimer !== null) clearTimeout(saveTimer)
+    try { stopAllCommands() } catch (error) {}
     try { stopHost() } catch (error) {}
     clearPlaybackTimer()
     try { closeDialog() } catch (error) {}
@@ -1344,6 +1869,7 @@ function setupRuntime(ctx) {
     if (win && typeof win.removeEventListener === 'function') { try { win.removeEventListener('keydown', onKeyDown, true) } catch (error) {} }
     if (typeof document.removeEventListener === 'function') { try { document.removeEventListener('visibilitychange', onVisibility) } catch (error) {} }
     try { restoreFrame() } catch (error) {}
+    try { if (window.__dshCofficeRooms === publicRooms) delete window.__dshCofficeRooms } catch (error) {}
     try { if (window.__dshWorkBackdropRooms === publicRooms) delete window.__dshWorkBackdropRooms } catch (error) {}
     const docEl = document.documentElement
     try { docEl.removeAttribute('data-dsh-wb'); docEl.removeAttribute('data-dsh-wb-translucent'); docEl.removeAttribute('data-dsh-wb-top') } catch (error) {}

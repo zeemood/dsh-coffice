@@ -1,0 +1,62 @@
+{
+  "format": "dsh-coffice.room.v2",
+  "id": "douyin",
+  "label": "抖音",
+  "desc": "抖音推荐 / 关注页的示例伴工室。下面的规则和资源文件都可以编辑、增删。",
+  "url": "https://www.douyin.com/?recommend=1&from_nav=1",
+  "login": true,
+  "ruleGroups": {
+    "working": true,
+    "after": true,
+    "returnSession": true,
+    "basic": true,
+    "switchOn": true
+  },
+  "rules": {
+    "working": [
+      {
+        "id": "douyin-autoPlay",
+        "type": "script",
+        "name": "开工自动开演",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-actions.js\n// 干活时把视频浮到最上面并开始播放。想静音播放就把 muted 改成 true。\nstartDouyinPlayback({ muted: false });\n"
+      }
+    ],
+    "after": [
+      {
+        "id": "douyin-autoPause",
+        "type": "script",
+        "name": "收工自动暂停",
+        "enabled": true,
+        "source": "// 这一轮干活结束后暂停视频。\nstopDouyinPlayback();\n"
+      }
+    ],
+    "returnSession": [
+      {
+        "id": "douyin-keepPlayingInSession",
+        "type": "script",
+        "name": "回会话后继续看",
+        "enabled": false,
+        "source": "// 干活中手动切回会话层时，继续在下面播放。默认关闭，按需启用。\nstartDouyinPlayback({ muted: false });\n"
+      }
+    ],
+    "basic": [
+      {
+        "id": "douyin-autoContinue",
+        "type": "script",
+        "name": "自动连播",
+        "enabled": true,
+        "source": "// 像篡改猴脚本一样在伴工室网页加载完成后执行。\n// 不想自动连播时把 true 改成 false，或直接禁用/删除这条规则。\ncoffice.setAutoContinue(true);\n"
+      }
+    ],
+    "switchOn": [
+      {
+        "id": "douyin-ready",
+        "type": "script",
+        "name": "开工前检查页面",
+        "enabled": true,
+        "source": "// 总开关从关到开时执行一次。这里可以做页面检查、准备环境或调用 coffice.pause()。\n"
+      }
+    ]
+  }
+}

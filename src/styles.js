@@ -19,7 +19,7 @@ html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root .dwb-controlsHost * { visi
 html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { --dsw-alias-bg-base: transparent !important; }
 html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { background-color: transparent !important; }
 
-#dsh-work-backdrop-root { position: static; }
+#dsh-coffice-root { position: static; }
 
 .dwb-video-host {
   position: fixed;
@@ -31,8 +31,8 @@ html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { background-color: tr
   background: #000;
   pointer-events: none;
 }
-#dsh-work-backdrop-root[data-layer="on"] .dwb-video-host { display: block; }
-#dsh-work-backdrop-root[data-layer="on"][data-position="video"] .dwb-video-host {
+#dsh-coffice-root[data-layer="on"] .dwb-video-host { display: block; }
+#dsh-coffice-root[data-layer="on"][data-position="video"] .dwb-video-host {
   z-index: 2147482000;
   pointer-events: auto;
 }
@@ -53,7 +53,7 @@ html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { background-color: tr
   background: rgb(255 255 255 / var(--wb-opacity, 0.85));
 }
 body[data-ds-dark-theme] .dwb-veil { background: rgb(21 21 23 / var(--wb-opacity, 0.85)); }
-#dsh-work-backdrop-root[data-layer="on"][data-position="session"] .dwb-veil { display: block; }
+#dsh-coffice-root[data-layer="on"][data-position="session"] .dwb-veil { display: block; }
 
 .dwb-controls {
   position: fixed;
@@ -245,6 +245,44 @@ body[data-ds-dark-theme] .dwb-veil { background: rgb(21 21 23 / var(--wb-opacity
 .dwb-usMeta[data-kind="ok"] { color: #16a34a; opacity: 1; }
 .dwb-usSource { width: 100%; margin-top: 6px; }
 .dwb-usActions { display: flex; gap: 8px; margin-top: 8px; }
+
+/* 伴工室配置：总则 / 伴工室标签 / 四类规则 / 浮层编辑器 */
+.dwb-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22)); }
+.dwb-tab { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; font-size: 13px; line-height: 1.35; white-space: nowrap; border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer; }
+.dwb-tab:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12)); }
+.dwb-tab.is-active { background: #2f7cf6; border-color: #2f7cf6; color: #fff; font-weight: 600; }
+.dwb-tab.is-enabled:not(.is-active) { border-color: rgba(47, 124, 246, 0.35); background: rgba(47, 124, 246, 0.08); }
+.dwb-tabBadge { padding: 0 5px; border-radius: 999px; background: rgba(47, 124, 246, 0.13); color: #2f7cf6; font-size: 10px; line-height: 1.6; font-weight: 500; }
+.dwb-tab.is-active .dwb-tabBadge { background: rgba(255, 255, 255, 0.22); color: #fff; }
+.dwb-tabTool { border: 1px dashed var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.4)); font-size: 12px; opacity: 0.85; }
+.dwb-paneHost { min-width: 0; }
+.dwb-firstSection { margin-top: 0; padding-top: 0; border-top: 0; }
+.dwb-pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; line-height: 1.5; background: rgba(128, 128, 128, 0.14); white-space: nowrap; }
+.dwb-pillWarn { background: rgba(245, 158, 11, 0.18); color: #b45309; }
+.dwb-kicker { margin: 2px 0 10px; font-size: 12px; line-height: 1.5; opacity: 0.65; }
+.dwb-roomHead { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; }
+.dwb-roomTitle { margin: 0 0 2px; font-size: 19px; font-weight: 600; }
+.dwb-ruleGroup { margin-top: 14px; padding: 13px 14px 11px; border-radius: 14px; border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)); background: rgba(128, 128, 128, 0.04); }
+.dwb-groupHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 6px; }
+.dwb-groupTitle { display: block; font-size: 15px; font-weight: 600; line-height: 1.45; cursor: pointer; }
+.dwb-ruleRow { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 0; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16)); }
+.dwb-ruleCard { margin-top: 8px; padding: 9px 10px 8px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22)); background: var(--dsw-alias-bg-module-platform, rgba(255, 255, 255, 0.04)); }
+.dwb-ruleCardHead { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.dwb-ruleName { font-size: 13px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.dwb-ruleSpacer { flex: 1 1 auto; }
+.dwb-rulePreview { display: block; margin-top: 6px; font: 11px/1.5 ui-monospace, Consolas, monospace; opacity: 0.72; white-space: pre-wrap; word-break: break-all; }
+.dwb-btn { border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3)); background: transparent; color: inherit; cursor: pointer; line-height: 1.4; }
+.dwb-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12)); }
+.dwb-btnSmall { padding: 4px 8px; border-radius: 7px; font-size: 12px; }
+.dwb-btnPrimary { background: #2f7cf6; border-color: #2f7cf6; color: #fff; }
+.dwb-btnPrimary:hover:not(:disabled) { background: #2468d8; }
+.dwb-btnDanger { color: #dc2626; border-color: rgba(220, 38, 38, 0.35); }
+.dwb-warning { margin-top: 10px; padding: 8px 10px; border-radius: 9px; font-size: 12px; line-height: 1.6; background: rgba(245, 158, 11, 0.13); border: 1px solid rgba(245, 158, 11, 0.32); }
+.dwb-toolOverlay { z-index: 2147483600; }
+.dwb-toolCard { width: min(640px, 100%); }
+.dwb-toolCard .dwb-btnRow { align-items: center; }
+.dwb-toolCard label.dwb-btn { display: inline-flex; }
+
 `
 
 export const GEAR_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.64 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01A1.7 1.7 0 0 0 10.04 3V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z"/></svg>'

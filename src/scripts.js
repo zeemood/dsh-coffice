@@ -122,3 +122,40 @@ export function buildShortcutScript(token) {
 }
 
 export const SHORTCUT_SCRIPT = buildShortcutScript(SHORTCUT_TOKEN)
+
+/**
+ * Wrap a user rule in a small guest-side runtime. Rules are ordinary JavaScript like
+ * Tampermonkey scripts, with a tiny `coffice` API to control playback:
+ *   coffice.play({ muted?: boolean }), coffice.pause(), coffice.setAutoContinue(bool),
+ *   coffice.context = { room, group, phase, position, url }.
+ * Resource imports (@require) are already prepended by resolveRuleResources().
+ */
+export function buildRuleScript(source, context = {}) {
+  const ctx = JSON.stringify(context && typeof context === 'object' ? context : {}).replace(/</g, '\\u003c')
+  return `(async () => {
+  const __effects = {};
+  const coffice = Object.freeze({
+    context: ${ctx},
+    play(opts) {
+      __effects.intent = 'play';
+      if (opts && typeof opts.muted === 'boolean') __effects.muted = opts.muted;
+      return __effects;
+    },
+    pause() { __effects.intent = 'pause'; return __effects; },
+    setAutoContinue(value) { __effects.autoContinue = value !== false; return __effects; },
+  });
+  try {
+    const __result = await (async () => {
+${String(source == null ? '' : source)}
+    })();
+    if (__result && typeof __result === 'object') {
+      if (__result.intent === 'play' || __result.intent === 'pause') __effects.intent = __result.intent;
+      if (typeof __result.muted === 'boolean') __effects.muted = __result.muted;
+      if (typeof __result.autoContinue === 'boolean') __effects.autoContinue = __result.autoContinue;
+    }
+    return JSON.stringify({ ok: true, effects: __effects });
+  } catch (error) {
+    return JSON.stringify({ ok: false, error: String((error && error.message) || error) });
+  }
+})()`
+}

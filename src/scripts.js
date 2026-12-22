@@ -2,8 +2,12 @@
 // Each snippet is an async IIFE that resolves to a JSON string, so the result stays
 // plain data across Electron's executeJavaScript boundary.
 
-export function buildPlayScript({ muted, autoContinue = true }) {
-  const wantMuted = muted ? 'true' : 'false'
+export function buildPlayScript({ muted, autoContinue = true } = {}) {
+  // Leave the player's mute state alone unless a mute rule is explicit.
+  // Otherwise we would overwrite the mute that the user (or Douyin itself)
+  // already chose; a third-party player gets this right by never calling
+  // `muted = false` in its autoplay path.
+  const wantMuted = muted === true ? 'true' : muted === false ? 'false' : 'null'
   const wantAutoContinue = autoContinue === false ? 'false' : 'true'
   return `(async () => {
   try {
@@ -51,29 +55,30 @@ export function buildPlayScript({ muted, autoContinue = true }) {
       }
     } catch (error) {}
     const wantMuted = ${wantMuted};
-    if (!target.paused && Boolean(target.muted) === wantMuted) {
+    if (wantMuted !== null) target.muted = wantMuted;
+    if (!target.paused) {
       return JSON.stringify({ ok: true, muted: Boolean(target.muted), fallback: false, tag: target.tagName, already: true });
-    }
-    if (wantMuted) {
-      target.muted = true;
-    } else {
-      target.muted = false;
-      try {
-        await target.play();
-        if (!target.paused) return JSON.stringify({ ok: true, muted: Boolean(target.muted), fallback: false, tag: target.tagName });
-      } catch (error) {
-        target.muted = true;
-      }
     }
     try {
       await target.play();
     } catch (error) {
-      return JSON.stringify({ ok: false, reason: (error && error.name === 'NotAllowedError') ? 'blocked' : 'play-failed', detail: String((error && error.message) || error) });
+      // Unmuted autoplay may be blocked. Fall back to muted playback, but
+      // never undo a mute the page or the user already selected.
+      if (!target.muted) {
+        target.muted = true;
+        try {
+          await target.play();
+        } catch (retryError) {
+          return JSON.stringify({ ok: false, reason: (retryError && retryError.name === 'NotAllowedError') ? 'blocked' : 'play-failed', detail: String((retryError && retryError.message) || retryError) });
+        }
+      } else if (error) {
+        return JSON.stringify({ ok: false, reason: (error.name === 'NotAllowedError') ? 'blocked' : 'play-failed', detail: String((error && error.message) || error) });
+      }
     }
     if (target.paused) {
       return JSON.stringify({ ok: false, reason: 'play-failed', detail: 'media stayed paused' });
     }
-    return JSON.stringify({ ok: true, muted: Boolean(target.muted), fallback: !wantMuted, tag: target.tagName });
+    return JSON.stringify({ ok: true, muted: Boolean(target.muted), fallback: false, tag: target.tagName });
   } catch (error) {
     return JSON.stringify({ ok: false, reason: 'play-failed', detail: String((error && error.message) || error) });
   }
@@ -90,6 +95,28 @@ export const PAUSE_SCRIPT = `(() => {
   } catch (error) {
     return JSON.stringify({ ok: false, reason: 'pause-failed', detail: String((error && error.message) || error) });
   }
+})()`
+
+// 总则「静音伴工室」的页面级兜底。它只操作伴工室 webview 里的媒体元素，
+// 不触碰 DSH 宿主页面，因此不会影响会话审批、完成等通知提示音。
+export const MUTE_ROOM_SCRIPT = `(() => {
+  try {
+    let count = 0;
+    for (const media of document.querySelectorAll('video,audio')) {
+      if (!media.muted) { media.muted = true; count += 1; }
+    }
+    return JSON.stringify({ ok: true, count });
+  } catch (error) { return JSON.stringify({ ok: false, count: 0 }); }
+})()`
+
+export const UNMUTE_ROOM_SCRIPT = `(() => {
+  try {
+    let count = 0;
+    for (const media of document.querySelectorAll('video,audio')) {
+      if (media.muted) { media.muted = false; count += 1; }
+    }
+    return JSON.stringify({ ok: true, count });
+  } catch (error) { return JSON.stringify({ ok: false, count: 0 }); }
 })()`
 
 // Focus inside the Douyin guest never bubbles keydown to the host window, and Electron's

@@ -15,7 +15,12 @@ html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root {
    explicitly (a plain inherited hide is not enough) and then re-enable only our controls. */
 html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root * { visibility: hidden !important; }
 html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root .dwb-controlsHost,
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root .dwb-controlsHost * { visibility: visible !important; }
+html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root .dwb-controlsHost *,
+html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root [data-dsh-wb-sidebar="1"],
+html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root [data-dsh-wb-sidebar="1"] * { visibility: visible !important; }
+/* The DSH sidebar stays visible and interactive above the video layer. A click inside it
+   switches back to the session layer (see onSidebarPointer). */
+html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root [data-dsh-wb-sidebar="1"] { pointer-events: auto !important; }
 html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { --dsw-alias-bg-base: transparent !important; }
 html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { background-color: transparent !important; }
 
@@ -24,7 +29,9 @@ html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { background-color: tr
 .dwb-video-host {
   position: fixed;
   top: var(--dsh-windows-titlebar-height, 0px);
-  left: 0; right: 0; bottom: 0;
+  /* Only the main pane is the non-session layer: the DSH sidebar stays uncovered and usable. */
+  left: var(--dwb-sidebar-width, 0px);
+  right: 0; bottom: 0;
   z-index: 1;
   display: none;
   overflow: hidden;
@@ -244,6 +251,9 @@ body[data-ds-dark-theme] .dwb-veil { background: rgb(21 21 23 / var(--wb-opacity
 .dwb-usMeta[data-kind="error"] { color: #dc2626; opacity: 1; }
 .dwb-usMeta[data-kind="ok"] { color: #16a34a; opacity: 1; }
 .dwb-usSource { width: 100%; margin-top: 6px; }
+.dwb-usLinkRow { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.dwb-usLinkRow .dwb-usLinkInput { flex: 1 1 auto; width: auto; min-width: 0; margin-top: 0; }
+.dwb-usLinkRow .dwb-btn { flex: 0 0 auto; white-space: nowrap; }
 .dwb-usActions { display: flex; gap: 8px; margin-top: 8px; }
 
 /* 伴工室配置：总则 / 伴工室标签 / 四类规则 / 浮层编辑器 */

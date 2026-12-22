@@ -82,7 +82,7 @@ return coffice.play()
 
 ### 篡改猴（Tampermonkey）兼容
 
-规则编辑框接受 `.user.js` 文件导入，也可直接粘贴带 `// ==UserScript==` 头的脚本。规则卡片会显示「篡改猴脚本」，并解析/展示：
+规则编辑框接受 `.user.js` 文件导入、**脚本链接导入**，也可直接粘贴带 `// ==UserScript==` 头的脚本。链接导入会通过 Host 下载公开的 `http(s)` 脚本（最多 512KB 下载、单条规则上限 60KB），自动填入源码并识别元数据；GitHub 的 `blob` 页面链接会自动转换为 `raw.githubusercontent.com` 的原始文件地址。规则卡片会显示「篡改猴脚本」，并解析/展示：
 
 - `@name`、`@version`、`@description`、`@run-at`、`@grant`、`@match` / `@include` / `@exclude`、`@require`、`@resource`。
 - 带 `@match` / `@include` 的规则只会在地址匹配（且未被 `@exclude` 排除）的页面执行；没有匹配头的规则仍对当前伴工室页面生效。
@@ -130,8 +130,8 @@ src/client.js       DSH 客户端：侧栏面板、编辑弹窗、webview 宿、
 src/host.js         文件存储、ZIP 导入导出、命令进程、同源接口（构建时整体复制为 lib/index.js）
 src/i18n.js         中英文文案
 seed/               首次运行复制进 profile .dsh-coffice 的抖音伴工室种子，不是内置代码
-build.mjs           生成 lib/client.js（约 225 KiB）和 lib/index.js
-test/logic.test.mjs 15 项逻辑/数据/状态机测试（含 Tampermonkey 元数据与 GM 运行时）
+build.mjs           生成 lib/client.js（约 230 KiB）和 lib/index.js
+test/logic.test.mjs 16 项逻辑/数据/状态机测试（含链接导入、Tampermonkey 元数据与 GM 运行时）
 test/host.test.mjs  6 项 Host 文件存储/导入导出/命令/远程资源缓存/GM 存储测试（真实起停子进程）
 ```
 

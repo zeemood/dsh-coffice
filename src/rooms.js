@@ -24,6 +24,23 @@ function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
+function roomResources(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  let total = 0
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== 'string' || value.length > 100000) continue
+    if (total + value.length > 1000000) break
+    const clean = key.replace(/\\/g, '/').replace(/^\.\//, '')
+    const parts = clean.split('/')
+    if (!clean.startsWith('resources/') || clean.length > 160) continue
+    if (parts.length < 2 || !parts.every((part) => /^[A-Za-z0-9._-]+$/.test(part))) continue
+    out[clean] = value
+    total += value.length
+  }
+  return out
+}
+
 export function normalizeRoomRule(raw) {
   if (!raw || typeof raw !== 'object') return null
   if (typeof raw.key !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/.test(raw.key)) return null
@@ -95,6 +112,7 @@ export function normalizeRoomDefinition(raw) {
     desc: roomText(raw.desc, 500),
     url: roomText(raw.url, 2048),
     login: raw.login === true,
+    resources: roomResources(raw.resources),
     rules,
     scripts,
   }

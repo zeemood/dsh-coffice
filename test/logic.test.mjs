@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
-  DEFAULT_PREFS, DEBOUNCE_MS, DOUYIN_URL, normalizePrefs, validateCustomUrl, resolveUrl,
+  DEFAULT_PREFS, DEBOUNCE_MS, DOUYIN_URL, normalizePrefs, validateCustomUrl, normalizeRuleImportUrl, resolveUrl,
   phaseOfStatus, decide, createEngine, workspaceKeyFor, isToggleShortcut,
   normalizeCustomRules, normalizeUserRooms, normalizeResources, parseRuleRequires,
   resolveRuleResources, workspaceToStored, workspaceFromStored, exportRoomPack, parseRoomPack,
@@ -11,6 +11,7 @@ import {
 } from '../src/logic.js'
 import { buildRuleScript, buildShortcutScript, SHORTCUT_TOKEN, GM_MESSAGE_TOKEN } from '../src/scripts.js'
 import { parseUserscript, inspectRuleScript, ruleScriptApplies } from '../src/userscripts.js'
+import { createRoomRegistry } from '../src/rooms.js'
 
 function makeScheduler() {
   let next = 0
@@ -37,6 +38,8 @@ test('defaults: no rooms in memory means the master switch cannot be enabled', (
   assert.equal(p.enabled, true)
   assert.equal(p.source, 'douyin')
   assert.equal(p.sessionOpacity, 0.85)
+  assert.equal(p.muteRoom, true, '静音伴工室 defaults on')
+  assert.equal(normalizePrefs({ ...p, muteRoom: false }).muteRoom, false)
   assert.equal(normalizePrefs({ ...p, sessionOpacity: 0.1 }).sessionOpacity, 0.3)
   const bad = normalizePrefs({ enabled: true, source: 'ghost', userRooms: [ROOM] })
   assert.equal(bad.source, 'douyin', 'invalid active room falls back to the first saved room')
@@ -54,6 +57,19 @@ test('URL validation and resolution only use user room files', () => {
   const p = normalizePrefs({ source: 'demo', userRooms: [{ id: 'demo', label: 'Demo', url: 'https://example.com/v' }] })
   assert.equal(resolveUrl(p), 'https://example.com/v')
   assert.equal(resolveUrl(normalizePrefs({ source: 'custom', customUrl: 'https://example.com/v' })), null)
+})
+
+test('rule script import links normalize GitHub blob pages and reject non-http schemes', () => {
+  assert.deepEqual(normalizeRuleImportUrl(''), { ok: false, error: 'empty' })
+  assert.deepEqual(normalizeRuleImportUrl('not a url'), { ok: false, error: 'invalid' })
+  assert.deepEqual(normalizeRuleImportUrl('file:///C:/script.user.js'), { ok: false, error: 'protocol' })
+  assert.deepEqual(normalizeRuleImportUrl('javascript:alert(1)'), { ok: false, error: 'protocol' })
+  assert.equal(normalizeRuleImportUrl('https://example.com/a.user.js#section').url, 'https://example.com/a.user.js')
+  assert.equal(
+    normalizeRuleImportUrl('https://github.com/acme/rules/blob/main/douyin%20helper.user.js?raw=1').url,
+    'https://raw.githubusercontent.com/acme/rules/main/douyin%20helper.user.js',
+  )
+  assert.equal(normalizeRuleImportUrl('https://raw.githubusercontent.com/acme/rules/main/a.user.js').url, 'https://raw.githubusercontent.com/acme/rules/main/a.user.js')
 })
 
 test('phase and shortcut helpers', () => {
@@ -105,8 +121,13 @@ test('rule-driven engine: manual pins, sessions and disabling', () => {
   const snap = () => engine.getSnapshot()
   engine.command('show')
   assert.equal(snap().position, 'video')
-  assert.equal(snap().mode, 'manual-play')
+  assert.equal(snap().mode, 'below-paused', 'manual layer switch preserves the paused state')
+  assert.equal(snap().intent, 'pause')
+  engine.setRulePlayback('play')
   assert.equal(snap().intent, 'play')
+  engine.command('hide')
+  assert.equal(snap().intent, 'play', 'manual layer switch does not override rule playback intent')
+  engine.setRulePlayback('pause')
   engine.command('hide')
   assert.equal(snap().position, 'session')
   engine.setRulePlayback('play')
@@ -194,8 +215,18 @@ test('profile workspace round-trips settings, rooms, rules and resources (no loc
   p.userRooms[0].ruleGroups = { ...p.userRooms[0].ruleGroups, after: false }
   p.userRooms[0].resources = normalizeResources({ 'resources/actions.js': 'async function noop() { return coffice.play({ muted: true }) }' })
   p.sessionOpacity = 0.72
+  p.autoPlay = false
+  p.autoPauseOnDone = false
+  p.autoMute = true
+  p.keepPlayingInSession = true
+  p.muteRoom = false
   const stored = workspaceToStored(p)
   assert.equal(stored.settings.enabled, true)
+  assert.equal(stored.settings.autoPlay, false)
+  assert.equal(stored.settings.autoPauseOnDone, false)
+  assert.equal(stored.settings.autoMute, true)
+  assert.equal(stored.settings.keepPlayingInSession, true)
+  assert.equal(stored.settings.muteRoom, false)
   assert.equal(stored.rooms.length, 1)
   assert.equal(stored.rooms[0].id, 'douyin')
   assert.equal(stored.rooms[0].rules.working[0].id, 'play')
@@ -205,6 +236,11 @@ test('profile workspace round-trips settings, rooms, rules and resources (no loc
   assert.equal(restored.enabled, true)
   assert.equal(restored.sessionOpacity, 0.72)
   assert.equal(restored.source, 'douyin')
+  assert.equal(restored.autoPlay, false)
+  assert.equal(restored.autoPauseOnDone, false)
+  assert.equal(restored.autoMute, true)
+  assert.equal(restored.keepPlayingInSession, true)
+  assert.equal(restored.muteRoom, false)
   assert.equal(ruleGroupEnabled(restored, 'after'), false)
   assert.equal(restored.userRooms[0].resources['resources/actions.js'].includes('noop'), true)
   assert.equal(restored.customRules.douyin.switchOn[0].command, 'echo hi')
@@ -246,6 +282,46 @@ test('shipped Douyin example is ordinary seed data and its rules are editable sc
   assert.equal(resolved.ok, true)
   assert.ok(resolved.code.includes('function startDouyinPlayback'))
   for (const group of RULE_GROUPS) assert.ok(Array.isArray(rules[group]), group)
+  // Every seed script must resolve its helper imports, including after and returnSession hooks.
+  for (const rule of RULE_GROUPS.flatMap((group) => rules[group])) {
+    if (rule.type !== 'script') continue
+    const checked = resolveRuleResources(rule.source, { 'resources/douyin-actions.js': helper })
+    assert.equal(checked.ok, true, rule.name + ': ' + checked.error)
+    if (/startDouyinPlayback|stopDouyinPlayback/.test(rule.source)) {
+      assert.ok(checked.code.includes('function startDouyinPlayback'), rule.name)
+    }
+  }
+  const autoPlay = rules.working.find((rule) => rule.id === 'douyin-autoPlay')
+  assert.ok(!autoPlay.source.includes('muted: false'), 'autoPlay must not overwrite the mute rule')
+  assert.ok(rules.working.find((rule) => rule.id === 'douyin-autoMute').source.includes('muted: true'))
+})
+
+test('room registry keeps resource files visible after workspace restore', () => {
+  const file = fileURLToPath(new URL('../seed/rooms/douyin/room.json', import.meta.url))
+  const room = JSON.parse(readFileSync(file, 'utf8'))
+  const helper = readFileSync(fileURLToPath(new URL('../seed/rooms/douyin/resources/douyin-actions.js', import.meta.url)), 'utf8')
+  const restored = workspaceFromStored({ settings: { enabled: true }, rooms: [{ ...room, resources: { 'resources/douyin-actions.js': helper } }] })
+  const registry = createRoomRegistry()
+  registry.register({ ...restored.userRooms[0], builtin: false })
+  assert.equal(registry.get('douyin').resources['resources/douyin-actions.js'], helper)
+})
+
+test('mute rule and generic play rule are order-independent', () => {
+  for (const order of [['play', 'mute'], ['mute', 'play']]) {
+    const scheduler = makeScheduler()
+    const engine = createEngine({ prefs: seeded(), scheduler, ruleDriven: true })
+    engine.observe({ running: true })
+    scheduler.fire()
+    for (const step of order) {
+      if (step === 'mute') engine.setRulePlayback('play', true)
+      else engine.setRulePlayback('play', undefined)
+    }
+    assert.equal(engine.getSnapshot().intent, 'play')
+    assert.equal(engine.getSnapshot().muted, true, order.join(' -> '))
+    engine.setRulePlayback('pause')
+    assert.equal(engine.getSnapshot().muted, null)
+    engine.dispose()
+  }
 })
 
 test('Tampermonkey metadata is parsed, inspected and matched against the current page', () => {

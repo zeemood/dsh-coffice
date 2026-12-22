@@ -86,15 +86,27 @@ test('mutating endpoints require JSON content-type; state survives a host re-app
   assert.equal(badMethod.status, 405)
   state.settings.enabled = true
   state.settings.sessionOpacity = 0.61
+  state.settings.muteRoom = false
+  state.settings.autoPlay = false
+  state.settings.autoPauseOnDone = false
+  state.settings.keepPlayingInSession = true
   const saved = await h.request('POST', PREFIX + '/state', state)
   assert.equal(saved.status, 200)
   const settings = JSON.parse(fs.readFileSync(path.join(h.stateDir, 'settings.json'), 'utf8'))
   assert.equal(settings.enabled, true)
   assert.equal(settings.sessionOpacity, 0.61)
+  assert.equal(settings.muteRoom, false)
+  assert.equal(settings.autoPlay, false)
+  assert.equal(settings.autoPauseOnDone, false)
+  assert.equal(settings.keepPlayingInSession, true)
   // Simulate DSH hot reload: same profile, a fresh registration.
   const h2 = mount(t, h.root)
   const reread = await h2.request('GET', PREFIX + '/state')
   assert.equal(reread.body.settings.sessionOpacity, 0.61)
+  assert.equal(reread.body.settings.muteRoom, false)
+  assert.equal(reread.body.settings.autoPlay, false)
+  assert.equal(reread.body.settings.autoPauseOnDone, false)
+  assert.equal(reread.body.settings.keepPlayingInSession, true)
   assert.equal(reread.body.rooms[0].id, 'douyin')
 })
 

@@ -77,30 +77,19 @@ function statusInfo(snapshot, supported) {
   if (health.loading) return { text: t('status.loading'), tone: 'loading', action: null }
   if (health.error) return { text: t('status.loadError'), tone: 'error', action: 'retry' }
   if (health.hint === 'invalid-url') return { text: t('status.invalidUrl'), tone: 'error', action: null }
-  if (snapshot.mode === 'afterglow') {
-    if (health.playing) return { text: t('status.afterglow'), tone: 'playing', action: null }
-    if (health.hint === 'no-video') return { text: t('status.novideo'), tone: 'loading', action: null }
-    if (health.hint === 'blocked') return { text: t('status.blockedPaused'), tone: 'error', action: null }
-    return { text: t('status.afterglowWaiting'), tone: 'loading', action: null }
+  // The capsule only reports which layer is on top and the conversation lifecycle.
+  // Playback/pause/audio are actions of individual room rules (for example the Douyin room),
+  // never a property of the generic 伴工室 feature: a room may be a document, a dashboard, etc.
+  const inRoom = snapshot.position === 'video'
+  const phase = snapshot.phase
+  if (phase === 'waiting') return { text: t('status.waiting'), tone: 'paused', action: null }
+  if (phase === 'done') return { text: t('status.done'), tone: 'paused', action: null }
+  if (phase === 'error') return { text: t('status.failed'), tone: 'paused', action: null }
+  if (inRoom) {
+    if (phase === 'running') return { text: t('status.inRoomWorking'), tone: 'playing', action: null }
+    return { text: t('status.inRoom'), tone: 'playing', action: null }
   }
-  if (snapshot.mode === 'session-play') {
-    if (health.playing) return { text: t('status.sessionPlaying'), tone: 'playing', action: null }
-    if (health.hint === 'blocked') return { text: t('status.blockedPaused'), tone: 'error', action: null }
-    if (health.hint === 'no-video') return { text: t('status.novideo'), tone: 'loading', action: null }
-    return { text: t('status.sessionPlayingWaiting'), tone: 'loading', action: null }
-  }
-  if (snapshot.position === 'video') {
-    if (health.playing) return { text: snapshot.phase === 'running' ? t('status.playing') : t('status.manualPlaying'), tone: 'playing', action: null }
-    if (health.hint === 'blocked') return { text: t('status.blockedPaused'), tone: 'error', action: null }
-    if (health.hint === 'no-video') return { text: t('status.novideo'), tone: 'loading', action: null }
-    return { text: snapshot.phase === 'running' ? t('status.preparing') : t('status.videoManualWaiting'), tone: 'loading', action: null }
-  }
-  // Video-layer playback hints belong to the video layer. While the session layer is in front we
-  // only report why the session is showing (waiting / done / failed / manual return / idle).
-  if (snapshot.phase === 'waiting') return { text: t('status.waiting'), tone: 'paused', action: null }
-  if (snapshot.phase === 'done') return { text: t('status.done'), tone: 'paused', action: null }
-  if (snapshot.phase === 'error') return { text: t('status.failed'), tone: 'paused', action: null }
-  if (snapshot.phase === 'running') return { text: t('status.manualSession'), tone: 'paused', action: null }
+  if (phase === 'running') return { text: t('status.sessionTopWorking'), tone: 'paused', action: null }
   return { text: t('status.idle'), tone: 'paused', action: null }
 }
 
@@ -221,9 +210,17 @@ function setupRuntime(ctx) {
     for (const room of prefs.userRooms || []) want.set(room.id, room)
     const sig = JSON.stringify([...want.values()])
     if (sig === syncedRoomSig) return false
-    for (const room of rooms.list()) rooms.unregister(room.id)
+    // Upsert before removing stale rooms. The registry notifies its listener on every
+    // register/unregister, so unregistering the active room first creates a transient empty
+    // snapshot; the settings panel then saw the active tab as missing and snapped back to
+    // 总则 whenever a rule/category switch updated a saved room. Keep the active room present
+    // throughout the sync, then drop only rooms which really disappeared.
+    const before = rooms.list().map((room) => room.id)
     for (const room of want.values()) {
       try { rooms.register({ ...room, builtin: false, login: room.login === true }) } catch (error) {}
+    }
+    for (const id of before) {
+      if (!want.has(id)) rooms.unregister(id)
     }
     syncedRoomSig = sig
     return true
@@ -300,6 +297,7 @@ function setupRuntime(ctx) {
   let painted = null
   let lastIntent = null
   let lastLayerPosition = null
+  let lastPins = null
   let lastRulePhase = 'idle'
   let wasEnabled = engine.getSnapshot().enabled
   const startedCommandIds = new Set()
@@ -335,8 +333,56 @@ function setupRuntime(ctx) {
       if (!frame) return null
       const children = Array.from(frame.children || [])
       const center = children.find((child) => typeof child.className === 'string' && child.className.indexOf('centerCol') >= 0) || null
-      return { frame, center }
+      const sidebar = children.find((child) => typeof child.className === 'string' && child.className.indexOf('sidebarCol') >= 0) || null
+      return { frame, center, sidebar }
     } catch (error) { return null }
+  }
+
+  let markedSidebar = null
+  let lastSidebarWidth = -1
+  let sidebarObserver = null
+  let observedSidebar = null
+
+  // The webview covers only the main pane. Measure DSH's sidebar column so the video starts at
+  // its right edge, and tag that column so CSS can keep it visible/clickable above the video.
+  function syncSidebarGeometry() {
+    const layout = getLayout()
+    const sidebar = layout && layout.sidebar ? layout.sidebar : null
+    if (markedSidebar && markedSidebar !== sidebar) {
+      try { markedSidebar.removeAttribute('data-dsh-wb-sidebar') } catch (error) {}
+      markedSidebar = null
+    }
+    if (sidebar && markedSidebar !== sidebar) {
+      try { sidebar.setAttribute('data-dsh-wb-sidebar', '1') } catch (error) {}
+      markedSidebar = sidebar
+    }
+    let width = 0
+    if (sidebar) {
+      try {
+        const rect = sidebar.getBoundingClientRect()
+        if (rect.width > 0.5) {
+          const max = Math.max(0, (Number(win && win.innerWidth) || 1800) - 160)
+          width = Math.max(0, Math.min(Math.round(rect.right), max))
+        }
+      } catch (error) {}
+    }
+    if (width !== lastSidebarWidth) {
+      lastSidebarWidth = width
+      try { document.documentElement.style.setProperty('--dwb-sidebar-width', width + 'px') } catch (error) {}
+    }
+    if (observedSidebar !== sidebar) {
+      try { if (sidebarObserver) sidebarObserver.disconnect() } catch (error) {}
+      sidebarObserver = null
+      observedSidebar = null
+      if (sidebar && typeof ResizeObserver === 'function') {
+        try {
+          sidebarObserver = new ResizeObserver(() => { try { syncSidebarGeometry() } catch (error) {} })
+          sidebarObserver.observe(sidebar)
+          observedSidebar = sidebar
+        } catch (error) { sidebarObserver = null }
+      }
+    }
+    return { sidebar, width }
   }
 
   function restoreFrame() {
@@ -393,12 +439,14 @@ function setupRuntime(ctx) {
     const room = rooms.get(snapshot && snapshot.prefs ? snapshot.prefs.source : '')
     const stored = room && snapshot.prefs.roomRules ? snapshot.prefs.roomRules[room.id] : undefined
     const rules = room ? getRoomRuleValues(room, stored) : {}
-    const context = { prefs: snapshot.prefs, rules, muted: snapshot.muted === true, url: snapshot.url }
+    // 总则「静音伴工室」是全局覆盖：不管伴工室自己的规则怎么选，传给页面的都是静音。
+    const muted = snapshot.muted === true || snapshot.prefs.muteRoom !== false
+    const context = { prefs: snapshot.prefs, rules, muted, url: snapshot.url }
     if (room) {
       const script = resolveRoomScript(room, hook, context)
       if (typeof script === 'string' && script) return script
     }
-    if (hook === 'play') return buildPlayScript({ muted: snapshot.muted === true, autoContinue: ruleAutoContinue })
+    if (hook === 'play') return buildPlayScript({ muted, autoContinue: ruleAutoContinue })
     if (hook === 'pause') return PAUSE_SCRIPT
     return null
   }
@@ -427,9 +475,12 @@ function setupRuntime(ctx) {
   }
 
   function defaultRoomId(prefs) {
-    const all = rooms.list()
-    if (all.some((room) => room.id === prefs.source)) return prefs.source
-    return all.length > 0 ? all[0].id : 'general'
+    // Prefer the snapshot's saved rooms over the live registry. Registry syncs emit
+    // intermediate notifications; consulting them here made the visible tab fall back to
+    // 总则 during a category/rule toggle even though the active room never changed.
+    const saved = Array.isArray(prefs && prefs.userRooms) ? prefs.userRooms : rooms.list()
+    if (saved.some((room) => room.id === prefs.source)) return prefs.source
+    return saved.length > 0 ? saved[0].id : 'general'
   }
 
   function emptyRuleGroups() {
@@ -774,17 +825,21 @@ function setupRuntime(ctx) {
       body.append(dom('p', { className: 'dwb-sub', text: '导出会包含这个伴工室的 room.json（名称、链接、四类规则、总开关规则）以及 resources/ 下的全部文件。解压后就是可直接放进 .dsh-coffice/rooms/ 的房间目录；其他伴工用「导入伴工室」选择压缩包或文件夹即可。' }), msg, dom('div', { className: 'dwb-btnRow' }, save, close))
     }
 
-    function openResourceEditor(roomId) {
-      const { body } = openTool('添加资源文件')
-      const nameInput = makeTextInput('', 'resources/helper.js')
-      const area = makeTextArea('', '// 这里写 JS / JSON / 文本资源。规则开头用 // @require ./resources/helper.js 引入。\n// 也可以直接写 // @require https://example.com/lib.js 引用远程链接。')
+    function openResourceEditor(roomId, existingKey) {
+      const editing = typeof existingKey === 'string' ? existingKey : ''
+      const editingRoom = (engine.getSnapshot().prefs.userRooms || []).find((item) => item.id === roomId)
+      const editingText = editing && editingRoom && editingRoom.resources ? editingRoom.resources[editing] : ''
+      const { body } = openTool(editing ? '编辑资源文件' : '添加资源文件')
+      const nameInput = makeTextInput(editing, 'resources/helper.js')
+      if (editing) nameInput.readOnly = true
+      const area = makeTextArea(editing && typeof editingText === 'string' ? editingText : '', '// 这里写 JS / JSON / 文本资源。规则开头用 // @require ./resources/helper.js 引入。\n// 也可以直接写 // @require https://example.com/lib.js 引用远程链接。')
       area.classList.add('dwb-usSource')
       const msg = dom('div', { className: 'dwb-msg' })
       const save = dom('button', { type: 'button', className: 'dwb-btn dwb-btnPrimary', text: '保存到 resources/' })
       const cancel = dom('button', { type: 'button', className: 'dwb-btn', text: '取消' })
       cancel.addEventListener('click', closeTool)
       save.addEventListener('click', () => {
-        let name = nameInput.value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+        let name = editing || nameInput.value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
         if (!name) { msg.dataset.kind = 'error'; msg.textContent = '请填写文件名，例如 resources/helper.js'; return }
         if (!name.startsWith('resources/')) name = 'resources/' + name
         const prefs = engine.getSnapshot().prefs
@@ -850,8 +905,67 @@ function setupRuntime(ctx) {
           msg.dataset.kind = 'ok'; msg.textContent = '已读取脚本文件 ' + file.name + '；规则名称和元数据已自动识别。'
         }).catch((error) => { msg.dataset.kind = 'error'; msg.textContent = '读取脚本失败：' + String(error && error.message || error) }).finally(() => { try { tmFile.value = '' } catch (error) {} })
       })
+      const scriptUrl = makeTextInput('', 'https://example.com/script.user.js')
+      scriptUrl.classList.add('dwb-usLinkInput')
+      scriptUrl.setAttribute('aria-label', '脚本链接')
+      const importLink = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '从链接导入' })
+      let importSeq = 0
+      importLink.addEventListener('click', () => {
+        const normalized = normalizeRuleImportUrl(scriptUrl.value)
+        if (!normalized.ok) {
+          msg.dataset.kind = 'error'
+          msg.textContent = normalized.error === 'empty' ? '请输入 .user.js 链接' : normalized.error === 'protocol' ? '只支持 http / https 链接' : '链接格式不正确'
+          return
+        }
+        const token = ++importSeq
+        importLink.disabled = true
+        importLink.textContent = '下载中…'
+        msg.dataset.kind = ''
+        msg.textContent = '正在通过 Host 下载脚本…'
+        Promise.resolve(hostRequest('/resource/fetch', { url: normalized.url })).then((response) => {
+          if (token !== importSeq) return
+          if (!response || response.ok !== true || typeof response.content !== 'string') {
+            msg.dataset.kind = 'error'
+            msg.textContent = '读取脚本失败：' + String(response && response.error || '无法访问该链接')
+            return
+          }
+          const text = response.content.replace(/^\uFEFF/, '')
+          if (!text.trim()) {
+            msg.dataset.kind = 'error'
+            msg.textContent = '该链接返回了空内容'
+            return
+          }
+          if (/^\s*</.test(text)) {
+            msg.dataset.kind = 'error'
+            msg.textContent = '该链接返回的是网页而不是脚本；请填写 .user.js 的原始文件（raw）链接。'
+            return
+          }
+          const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(text).length : text.length
+          if (bytes > RULE_SOURCE_MAX) {
+            msg.dataset.kind = 'error'
+            msg.textContent = '脚本超过单条规则 ' + Math.round(RULE_SOURCE_MAX / 1000) + 'KB 上限，请精简后再导入。'
+            return
+          }
+          scriptArea.value = text
+          typeSelect.value = 'script'
+          refreshType()
+          nameTouched = false
+          refreshMeta(true)
+          msg.dataset.kind = 'ok'
+          msg.textContent = '已从链接读取脚本' + (response.cached ? '（Host 缓存）' : '') + '；规则名称和元数据已自动识别。'
+        }).catch((error) => {
+          if (token !== importSeq) return
+          msg.dataset.kind = 'error'
+          msg.textContent = '读取脚本失败：' + String(error && error.message || error)
+        }).finally(() => {
+          if (token !== importSeq) return
+          importLink.disabled = false
+          importLink.textContent = '从链接导入'
+        })
+      })
       scriptWrap.appendChild(tmInfo)
       scriptWrap.appendChild(dom('div', { className: 'dwb-btnRow' }, dom('label', { className: 'dwb-btn dwb-btnSmall', text: '导入 .user.js 文件…' }, tmFile)))
+      scriptWrap.appendChild(dom('div', { className: 'dwb-usLinkRow' }, scriptUrl, importLink))
       const commandWrap = dom('div', null,
         field('本机命令', cmdInput, '命令在本机执行，权限与 DSH 相同。只运行你信任的命令，并用引号包住带空格的路径。每次执行前都会列出完整命令并要求确认。'),
         dom('div', { className: 'dwb-row' }, dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', text: '作为服务运行：关闭总开关时终止我启动的进程' })), dom('label', { className: 'dwb-switch' }, serviceCheck, dom('span', { className: 'dwb-slider' }))),
@@ -958,6 +1072,7 @@ function setupRuntime(ctx) {
         toggleRow('enabled', '来一趟伴工室', '打开后按规则运行当前伴工室，并触发「打开总开关时」规则；关闭会暂停并释放网页层，终止本插件为规则启动的进程。没有伴工室配置时总开关不可打开。'),
         toggleRow('autoSwitch', '干活时自动进入', '当前正在看的对话真正开始干活时，自动把当前伴工室浮到会话层上方；等待你处理、完成或出错时自动回到会话层。'),
         toggleRow('dnd', '专注模式', '临时关闭自动切层，手动撤销可用快捷键切换。'),
+        toggleRow('muteRoom', '静音伴工室', '总则级静音：只把伴工室网页里的声音静音（包括站内自动播放和连播），不会静音 DSH 会话的审批、完成等提示音。关闭后是否静音由各伴工室自己的规则决定。'),
         enableNote))
 
       const range = document.createElement('input')
@@ -1006,6 +1121,7 @@ function setupRuntime(ctx) {
           bind.enabled.disabled = !canEnable
           bind.autoSwitch.checked = prefs.autoSwitch === true; bind.autoSwitch.disabled = !supported
           bind.dnd.checked = prefs.dnd === true; bind.dnd.disabled = !supported
+          bind.muteRoom.checked = prefs.muteRoom !== false; bind.muteRoom.disabled = !supported
           bind.source.disabled = !supported || !loaded || !hasRooms
           enableNote.hidden = !(supported && loaded && !hasRooms) && !workspaceError
           enableNote.textContent = workspaceError ? ('读取伴工室配置失败：' + workspaceError + '。这里不会回退到 localStorage；请检查 profile 目录或重新导入。') : (loaded && !hasRooms ? '还没有伴工室配置。请点上方「＋ 导入伴工室」，导入一个伴工室 zip 压缩包或房间文件夹后，总开关才可以打开。' : '')
@@ -1022,7 +1138,7 @@ function setupRuntime(ctx) {
     const CATEGORY_META = [
       ['working', '干活时', '当前对话真正开始干活时触发。适合开工开演、准备环境。'],
       ['after', '结束后', '当前这一轮干活结束（完成或出错）时触发。适合收工暂停、清理现场。'],
-      ['returnSession', '回到会话后', '伴工室从顶层退回会话层时触发。适合手动回会话后继续播放或恢复页面状态。'],
+    ['returnSession', '回到会话后', '伴工室从顶层退回会话层时触发。适合手动回会话后暂停播放或恢复页面状态。'],
       ['basic', '基本规则', '总开关为开时生效，像篡改猴一样挂在伴工室页面上：每次页面加载后运行这里的脚本；命令类规则只在总开关打开时运行一次。'],
       ['switchOn', '打开总开关时', '总开关从关到开时触发一次。适合运行脚本或常驻本机命令（例如启动一个服务）；等待你确认后才执行命令。'],
     ]
@@ -1105,6 +1221,7 @@ function setupRuntime(ctx) {
         wrap.appendChild(section)
       }
 
+      // Resources are real files under the profile's rooms/<id>/resources directory.
       const resSection = dom('section', { className: 'dwb-ruleGroup' })
       resSection.appendChild(dom('div', { className: 'dwb-groupHead' },
         dom('div', { className: 'dwb-rowText' },
@@ -1114,15 +1231,8 @@ function setupRuntime(ctx) {
       const keys = Object.keys(resources).sort()
       if (keys.length === 0) resSection.appendChild(dom('p', { className: 'dwb-sub', text: '还没有资源文件。' }))
       for (const key of keys) {
-        const area = makeTextArea(resources[key])
-        area.classList.add('dwb-usCode')
-        area.setAttribute('aria-label', '资源 ' + key)
-        area.addEventListener('change', () => {
-          const prefs = engine.getSnapshot().prefs
-          const own = (prefs.userRooms || []).find((item) => item.id === roomId)
-          if (!own) return
-          setActiveResources({ ...(own.resources || {}), [key]: area.value })
-        })
+        const editRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall', text: '编辑' })
+        editRes.addEventListener('click', () => openResourceEditor(roomId, key))
         const removeRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-btnDanger', text: '删除文件' })
         removeRes.addEventListener('click', () => {
           if (!confirmAction('删除资源文件 ' + key + '？')) return
@@ -1134,8 +1244,9 @@ function setupRuntime(ctx) {
         })
         resSection.appendChild(dom('div', { className: 'dwb-ruleCard' },
           dom('div', { className: 'dwb-ruleCardHead' },
-            dom('code', { className: 'dwb-ruleName', text: key }), dom('span', { className: 'dwb-ruleSpacer' }), removeRes),
-          area))
+            dom('code', { className: 'dwb-ruleName', text: key }),
+            dom('span', { className: 'dwb-pill', text: String(resources[key] || '').length + ' 字符' }),
+            dom('span', { className: 'dwb-ruleSpacer' }), editRes, removeRes)))
       }
       const addRes = dom('button', { type: 'button', className: 'dwb-btn dwb-btnSmall dwb-addRule', text: '＋ 添加资源文件' })
       addRes.addEventListener('click', () => openResourceEditor(roomId))
@@ -1250,7 +1361,8 @@ function setupRuntime(ctx) {
     if (intent === 'play') {
       lastIntent = 'play'
       if (current.playInFlight) return
-      const sig = (snapshot.muted === true ? '1' : '0') + '|' + (snapshot.url || '') + '|' + JSON.stringify(snapshot.prefs.roomRules && snapshot.prefs.roomRules[snapshot.prefs.source] || {})
+      const wantMuted = snapshot.muted === true || snapshot.prefs.muteRoom !== false
+      const sig = (wantMuted ? '1' : '0') + '|' + (snapshot.url || '') + '|' + JSON.stringify(snapshot.prefs.roomRules && snapshot.prefs.roomRules[snapshot.prefs.source] || {})
       const now = Date.now()
       const due = force || sig !== lastPlaySig || (!snapshot.health.playing && now - lastPlayTry >= PLAY_RETRY_MS)
       if (!due) return
@@ -1272,7 +1384,7 @@ function setupRuntime(ctx) {
         thisHost.playInFlight = false
         const result = parseResult(raw)
         if (result && result.ok === true) {
-          engine.setHealth({ playing: true, muted: Boolean(result.muted), hint: result.fallback === true ? 'blocked' : null })
+          engine.setHealth({ playing: true, muted: Boolean(result.muted) || forceMute, hint: result.fallback === true ? 'blocked' : null })
         } else {
           const reason = result && result.reason
           if (reason === 'no-video') engine.setHealth({ playing: false, hint: 'no-video' })
@@ -1338,6 +1450,7 @@ function setupRuntime(ctx) {
     thisHost.opToken += 1
     thisHost.playInFlight = false
     thisHost.pauseInFlight = false
+    thisHost.workingTriggered = false
     lastPlaySig = ''
     lastPlayTry = 0
     engine.setHealth({ loading: true, error: null, hint: null, playing: false, muted: null })
@@ -1367,6 +1480,29 @@ function setupRuntime(ctx) {
     engine.setHealth({ loading: false, error: null, hint: null, playing: false, muted: null })
   }
 
+  // 总则「静音伴工室」只作用于这个伴工室 webview 的音频输出，不碰 DSH 宿主页面。
+  // 优先调用 Electron webview 的原生静音（和 dsh-douyin 的 WebView 静音同一层）；
+  // 原生方法不可用时退回到页面内把 video/audio.muted 置 true（和 dsh-workdouyin 同类做法）。
+  function applyRoomAudioMute(thisHost, force) {
+    if (!thisHost || host !== thisHost || thisHost.disposed || !thisHost.webview) return
+    const muted = engine.getSnapshot().prefs.muteRoom !== false
+    if (!force && thisHost.audioMuteApplied === muted) return
+    let native = false
+    try {
+      if (typeof thisHost.webview.setAudioMuted === 'function') {
+        thisHost.webview.setAudioMuted(muted)
+        native = true
+      }
+    } catch (error) { native = false }
+    thisHost.audioMuteNative = native
+    if (!native) {
+      try {
+        Promise.resolve(thisHost.webview.executeJavaScript(muted ? MUTE_ROOM_SCRIPT : UNMUTE_ROOM_SCRIPT, false)).catch(() => {})
+      } catch (error) {}
+    }
+    thisHost.audioMuteApplied = muted
+  }
+
   function createWebview(thisHost, reservation) {
     const webview = document.createElement('webview')
     webview.className = 'dwb-webview'
@@ -1381,6 +1517,8 @@ function setupRuntime(ctx) {
 
     on('dom-ready', () => {
       if (host !== thisHost || thisHost.disposed) return
+      // Must happen before loadDesired: the guest must already be silent when the site autoplays.
+      applyRoomAudioMute(thisHost, true)
       thisHost.ready = true
       if (!thisHost.loaded) {
         thisHost.loaded = true
@@ -1398,6 +1536,7 @@ function setupRuntime(ctx) {
 
     on('did-finish-load', () => {
       if (host !== thisHost || thisHost.disposed) return
+      applyRoomAudioMute(thisHost, true)
       clearLoadTimer(thisHost)
       thisHost.retryCount = 0
       clearPlaybackTimer()
@@ -1415,6 +1554,12 @@ function setupRuntime(ctx) {
           pendingRuleGroups.delete('switchOn')
           runScriptRules(live, 'switchOn')
         }
+        // 延迟加载的伴工室（例如抖音）是在进入「干活时」的视频层后才创建 webview 的，
+        // 这一次 onSnapshot 触发工作时 host 尚未 ready；页面加载完成后在这里补触发干活规则。
+        if (thisHost.workingTriggered !== true && live.phase === 'running' && live.position === 'video') {
+          thisHost.workingTriggered = true
+          triggerCategory(live, 'working')
+        }
       }
       runRoomHook(thisHost, 'onLoad')
       syncPlayback(true)
@@ -1429,6 +1574,7 @@ function setupRuntime(ctx) {
       thisHost.opToken += 1
       thisHost.playInFlight = false
       thisHost.pauseInFlight = false
+      thisHost.workingTriggered = false
       lastPlaySig = ''
       lastPlayTry = 0
     })
@@ -1459,10 +1605,14 @@ function setupRuntime(ctx) {
     on('media-started-playing', () => {
       if (host !== thisHost || thisHost.disposed) return
       const snapshot = engine.getSnapshot()
+      if (snapshot.prefs.muteRoom !== false) applyRoomAudioMute(thisHost, true)
       if (snapshot.intent === 'pause') { pauseNow(thisHost); return }
       if (snapshot.intent === 'play') {
-        lastPlaySig = (snapshot.muted === true ? '1' : '0') + '|' + (snapshot.url || '') + '|' + JSON.stringify(snapshot.prefs.roomRules && snapshot.prefs.roomRules[snapshot.prefs.source] || {})
-        engine.setHealth({ playing: true })
+        // Douyin creates/auto-plays a fresh video after each auto-advance. Re-apply the rule's
+        // mute/play choice on every media start; otherwise the next clip can become audible.
+        // Keep the error path alive too: an incomplete play must still be retried by the timer.
+        lastPlaySig = ''
+        syncPlayback(true)
       }
     })
 
@@ -1515,7 +1665,8 @@ function setupRuntime(ctx) {
     const thisHost = {
       lease: null, webview: null, ac: new AbortController(), offOpen: null,
       ready: false, loaded: false, retryCount: 0, retryTimer: null, loadTimer: null,
-      playInFlight: false, pauseInFlight: false, disposed: false, urlApplied: null, opToken: 0,
+      playInFlight: false, pauseInFlight: false, disposed: false, urlApplied: null, opToken: 0, workingTriggered: false,
+      audioMuteApplied: null, audioMuteNative: null,
     }
     host = thisHost
     engine.setHealth({ loading: true, error: null, hint: null, playing: false, muted: null })
@@ -1560,6 +1711,26 @@ function setupRuntime(ctx) {
     if (!before.enabled) return
     pendingSessionPinFor = null
     engine.command('toggle')
+  }
+
+  // Keep the DSH sidebar alive above the video. Clicking (or keyboard-activating) anything in it
+  // immediately pins the session layer, then the original sidebar action runs normally: pick a
+  // conversation / panel and its content is already uncovered.
+  function onSidebarPointer(event) {
+    try {
+      const snapshot = engine.getSnapshot()
+      if (!snapshot.enabled || snapshot.position !== 'video') return
+      const layout = getLayout()
+      const sidebar = layout && layout.sidebar
+      const target = event && event.target
+      if (!sidebar || !target || typeof sidebar.contains !== 'function' || !sidebar.contains(target)) return
+      // Remember that the user chose the sidebar while this running conversation was on screen.
+      // Navigating to a panel unmounts the probe (and its pin); if they come back to the same
+      // conversation while it is still running, refreshObserved restores this manual pin so the
+      // layer/status stays "已切回会话" instead of bouncing back to the video a second later.
+      pendingSessionPinFor = lastProbeId !== undefined && snapshot.phase === 'running' ? lastProbeId : null
+      engine.command('hide')
+    } catch (error) {}
   }
 
   function currentPanelId() {
@@ -1621,7 +1792,11 @@ function setupRuntime(ctx) {
   let win = null
   try { win = typeof window !== 'undefined' ? window : null } catch (error) { win = null }
   if (win && typeof win.addEventListener === 'function') win.addEventListener('keydown', onKeyDown, true)
-  if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onVisibility)
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibility)
+    document.addEventListener('pointerdown', onSidebarPointer, true)
+    document.addEventListener('click', onSidebarPointer, true)
+  }
 
   // --- session probe / current viewed session ------------------------------------------------
   function refreshObserved() {
@@ -1638,6 +1813,9 @@ function setupRuntime(ctx) {
           pendingSessionPinFor = null
           if (snap.enabled) engine.command('hide')
         } else if (snap.phase !== 'idle') {
+          pendingSessionPinFor = null
+        } else if (status !== undefined) {
+          // The run ended while we were away; don't pin a future run.
           pendingSessionPinFor = null
         }
       }
@@ -1662,8 +1840,13 @@ function setupRuntime(ctx) {
     refreshObserved()
   }
   let offStatus = null
+  let statusPoll = null
   if (statusService && typeof statusService.subscribe === 'function') {
     offStatus = statusService.subscribe(() => { refreshObserved() })
+    // uiSession.sessionStatus normally notifies on every transition. Keep a cheap safety poll
+    // as well: a missed "running → false" notification would otherwise leave the capsule stuck
+    // on "干活中" after the run has finished. observe() is idempotent for an unchanged status.
+    try { statusPoll = win.setInterval(refreshObserved, 500) } catch (error) { statusPoll = null }
   }
 
   // --- snapshot -> DOM / host ---------------------------------------------------------------
@@ -1672,6 +1855,7 @@ function setupRuntime(ctx) {
     root.dataset.layer = layerWanted ? 'on' : 'off'
     root.dataset.position = snapshot.position
     try { root.style.setProperty('--wb-opacity', String(snapshot.prefs.sessionOpacity)) } catch (error) {}
+    syncSidebarGeometry()
     const docEl = document.documentElement
     if (layerWanted) {
       docEl.setAttribute('data-dsh-wb', 'on')
@@ -1916,6 +2100,17 @@ function setupRuntime(ctx) {
     }
   }
 
+  // 延迟加载由当前伴工室的规则决定：只要「干活时」启用了脚本规则，空闲时就不创建 webview、
+  // 不加载站点，等真正进入干活时的视频层再加载。抖音伴工室自带「开工自动开演/自动静音」，
+  // 所以不会在总开关刚打开时先响一会；没有干活脚本的普通伴工室保持原来的预加载行为。
+  function shouldDeferGuestLoad(snapshot) {
+    if (!snapshot || !snapshot.enabled || !ruleGroupEnabled(snapshot.prefs, 'working')) return false
+    const roomId = snapshot.prefs.source
+    const hasWorkingScript = customGroupList(snapshot.prefs, roomId, 'working')
+      .some((rule) => rule.enabled !== false && rule.type === 'script')
+    return hasWorkingScript && snapshot.position !== 'video'
+  }
+
   function onSnapshot(snapshot) {
     if (disposed) return
     // 新建/导入的伴工室先同步进 registry，再重新发布一次快照（URL、房间名此时才齐全）。
@@ -1930,6 +2125,7 @@ function setupRuntime(ctx) {
     const previousPrefs = lastPrefs
     const previousPhase = lastRulePhase
     const previousLayer = lastLayerPosition
+    const previousPins = lastPins
     const previousEnabled = wasEnabled
     wasEnabled = snapshot.enabled
     if (previousEnabled && !snapshot.enabled) stopAllCommands()
@@ -1946,7 +2142,9 @@ function setupRuntime(ctx) {
     }
     lastLayerPosition = layerPosition
     if (supported) {
-      if (snapshot.enabled && !host) startHost()
+      if (snapshot.enabled && !host) {
+        if (!shouldDeferGuestLoad(snapshot)) startHost()
+      }
       else if (!snapshot.enabled && host) stopHost()
       else if (host && host.ready) {
         if (snapshot.url && snapshot.url !== host.urlApplied) loadDesired(host)
@@ -1955,6 +2153,7 @@ function setupRuntime(ctx) {
           engine.setHealth({ loading: false, hint: 'invalid-url' })
         }
       }
+      if (host && host.ready) applyRoomAudioMute(host, false)
       syncPlayback(false)
     }
 
@@ -1971,14 +2170,37 @@ function setupRuntime(ctx) {
       if (basicNow) runScriptRules(snapshot, 'basic')
       if (previousPrefs) {
         // 干活时：进入 video 层且对话处于 running（包括完成自动切层或手动切到已浮起的层）。
-        if (snapshot.phase === 'running' && layerPosition === 'video' && !(previousPhase === 'running' && previousLayer === 'video')) triggerCategory(snapshot, 'working')
+        if (snapshot.phase === 'running' && layerPosition === 'video'
+          && !(previousPhase === 'running' && previousLayer === 'video') && host && host.ready) {
+          host.workingTriggered = true
+          triggerCategory(snapshot, 'working')
+        }
         // 结束后：一轮 running/waiting 结束为 done 或 error 时。
-        if ((previousPhase === 'running' || previousPhase === 'waiting') && (snapshot.phase === 'done' || snapshot.phase === 'error')) triggerCategory(snapshot, 'after')
+        const justEnded = (previousPhase === 'running' || previousPhase === 'waiting')
+          && (snapshot.phase === 'done' || snapshot.phase === 'error')
+        if (justEnded) {
+          // 收工默认先停。这样即使规则脚本还没返回（或提前被销毁），也不会让上一轮的 play 意图漏到收工后。
+          // 若「结束后」分类里有启用的规则，规则脚本稍后仍可调用 coffice.play() 覆盖这个默认值。
+          const afterRules = customGroupList(snapshot.prefs, snapshot.prefs.source, 'after')
+          const hasAfterRule = ruleGroupEnabled(snapshot.prefs, 'after') && afterRules.some((rule) => rule.enabled !== false)
+          if (hasAfterRule) {
+            // 先记下阶段，再同步触发 recompute，避免重入的 onSnapshot 再次命中 justEnded。
+            lastRulePhase = snapshot.phase
+            lastPins = snapshot.pins
+            engine.setRulePlayback('pause')
+          }
+          triggerCategory(snapshot, 'after')
+        }
         // 回到会话后：视频层从最上面退回到会话层时（不含关总开关的退场，因为那时 enabled 已为 false）。
-        if (previousLayer === 'video' && layerPosition === 'session') triggerCategory(snapshot, 'returnSession')
+        // 另外，若用户是经侧栏面板回到仍在干活的同一对话（会话层的 pin 被跨页恢复了），
+        // 也要触发“回到会话后”规则，让“回会话后继续看”在会话层下面重新开播。
+        const resumedPinnedSession = snapshot.phase === 'running' && layerPosition === 'session'
+          && snapshot.pins === 'session' && previousPins !== 'session'
+        if ((previousLayer === 'video' && layerPosition === 'session') || resumedPinnedSession) triggerCategory(snapshot, 'returnSession')
       }
     }
     lastRulePhase = snapshot.phase
+    lastPins = snapshot.pins
   }
 
   const unsubscribe = engine.subscribe(onSnapshot)
@@ -2001,8 +2223,18 @@ function setupRuntime(ctx) {
     clearPlaybackTimer()
     try { closeDialog() } catch (error) {}
     if (offStatus) { try { offStatus() } catch (error) {} offStatus = null }
+    if (statusPoll !== null) { try { win.clearInterval(statusPoll) } catch (error) {} statusPoll = null }
     if (win && typeof win.removeEventListener === 'function') { try { win.removeEventListener('keydown', onKeyDown, true) } catch (error) {} }
-    if (typeof document.removeEventListener === 'function') { try { document.removeEventListener('visibilitychange', onVisibility) } catch (error) {} }
+    if (typeof document.removeEventListener === 'function') {
+      try { document.removeEventListener('visibilitychange', onVisibility) } catch (error) {}
+      try { document.removeEventListener('pointerdown', onSidebarPointer, true) } catch (error) {}
+      try { document.removeEventListener('click', onSidebarPointer, true) } catch (error) {}
+    }
+    try { if (sidebarObserver) sidebarObserver.disconnect() } catch (error) {}
+    sidebarObserver = null
+    try { if (markedSidebar) markedSidebar.removeAttribute('data-dsh-wb-sidebar') } catch (error) {}
+    markedSidebar = null
+    try { document.documentElement.style.removeProperty('--dwb-sidebar-width') } catch (error) {}
     try { restoreFrame() } catch (error) {}
     try { if (window.__dshCofficeRooms === publicRooms) delete window.__dshCofficeRooms } catch (error) {}
     try { if (window.__dshWorkBackdropRooms === publicRooms) delete window.__dshWorkBackdropRooms } catch (error) {}

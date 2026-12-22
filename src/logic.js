@@ -53,6 +53,8 @@ export const DEFAULT_PREFS = Object.freeze({
   customUrl: '',
   autoMute: false,
   dnd: false,
+  // 总则：整个伴工室（仅 webview 音频）静音，不碰 DSH 会话通知音。
+  muteRoom: true,
   keepPlayingInSession: false,
   roomRules: {},
   userscripts: [],
@@ -63,7 +65,7 @@ export const DEFAULT_PREFS = Object.freeze({
   loginSlot: '',
 })
 
-const BOOLEAN_KEYS = ['enabled', 'autoSwitch', 'autoPlay', 'autoPauseOnDone', 'autoMute', 'dnd', 'keepPlayingInSession']
+const BOOLEAN_KEYS = ['enabled', 'autoSwitch', 'autoPlay', 'autoPauseOnDone', 'autoMute', 'dnd', 'muteRoom', 'keepPlayingInSession']
 
 /** Merge stored values over defaults, dropping wrong types. Always returns a fresh object. */
 export function normalizePrefs(raw) {
@@ -363,6 +365,12 @@ export function workspaceToStored(prefs) {
       enabled: p.enabled === true && rooms.length > 0,
       autoSwitch: p.autoSwitch !== false,
       dnd: p.dnd === true,
+      // 这些是总则开关；漏存会让“静音 / 回会话续播 / 播放策略”在重载后被悄悄重置。
+      autoPlay: p.autoPlay !== false,
+      autoPauseOnDone: p.autoPauseOnDone !== false,
+      autoMute: p.autoMute === true,
+      muteRoom: p.muteRoom !== false,
+      keepPlayingInSession: p.keepPlayingInSession === true,
       sessionOpacity: p.sessionOpacity,
       source,
       loginSlot: normalizeLoginSlot(p.loginSlot),
@@ -388,6 +396,31 @@ export function workspaceFromStored(data) {
     const room = { id: item.id, label: item.label, url: item.url, desc: item.desc, login: item.login === true, ruleGroups: normalizeRuleGroups(item.ruleGroups), resources: normalizeResources(item.resources) }
     rooms.push(room)
     customRules[item.id] = item.rules && typeof item.rules === 'object' ? item.rules : (item.customRules && typeof item.customRules === 'object' ? item.customRules : {})
+  }
+  // One-time repair of the old bundled Douyin template. Older runs can write these legacy
+  // rule bodies back over the profile, so match the shipped text narrowly and leave user edits alone.
+  const legacy = customRules.douyin
+  if (legacy && typeof legacy === 'object') {
+    const repair = (group, id, oldText, newText) => {
+      const list = Array.isArray(legacy[group]) ? legacy[group] : []
+      legacy[group] = list.map((rule) => rule && rule.id === id && typeof rule.source === 'string' && rule.source === oldText ? { ...rule, source: newText } : rule)
+    }
+    repair('working', 'douyin-autoPlay',
+      '// @require ./resources/douyin-actions.js\n// 干活时把视频浮到最上面并开始播放。想静音播放就把 muted 改成 true。\nstartDouyinPlayback({ muted: false });\n',
+      '// @require ./resources/douyin-actions.js\n// 干活时把视频浮到最上面并开始播放；是否静音由「开工自动静音」规则控制。\nstartDouyinPlayback();\n')
+    repair('after', 'douyin-autoPause',
+      '// 这一轮干活结束后暂停视频。\nstopDouyinPlayback();\n',
+      '// @require ./resources/douyin-actions.js\n// 这一轮干活结束后暂停视频。\nstopDouyinPlayback();\n')
+    const returnRules = Array.isArray(legacy.returnSession) ? legacy.returnSession : []
+    const pausedOnReturn = {
+      id: 'douyin-pauseOnReturn', type: 'script', name: '回会话后暂停播放', enabled: true,
+      source: '// @require ./resources/douyin-actions.js\n// 回到会话层后暂停伴工室里的播放（例如视频在后台继续播时）。\nstopDouyinPlayback();\n',
+    }
+    const withoutLegacyKeep = returnRules.filter((rule) => !(rule && rule.id === 'douyin-keepPlayingInSession'))
+    const hasPauseOnReturn = withoutLegacyKeep.some((rule) => rule && rule.id === 'douyin-pauseOnReturn')
+    if (withoutLegacyKeep.length !== returnRules.length || (returnRules.some((rule) => rule && rule.id === 'douyin-pauseOnReturn') && !!returnRules.some((rule) => rule && rule.id === 'douyin-keepPlayingInSession'))) {
+      legacy.returnSession = hasPauseOnReturn ? withoutLegacyKeep : [...withoutLegacyKeep, pausedOnReturn]
+    }
   }
   const normalizedRooms = normalizeUserRooms(rooms)
   const ids = new Set(normalizedRooms.map((room) => room.id))
@@ -456,7 +489,30 @@ export function normalizeUserscripts(raw) {
 }
 
 /**
- * Validate a user-supplied custom link. Only http(s), and never loopback / LAN / link-local hosts.
+ * Normalize a link used to import a rule script from a URL. Direct .user.js links are returned
+ * as-is; GitHub "blob" links (which open an HTML page) are converted to their raw file URL.
+ * The Host still enforces its SSRF guard before fetching anything.
+ * @returns {{ok: true, url: string} | {ok: false, error: 'empty'|'invalid'|'protocol'}}
+ */
+export function normalizeRuleImportUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return { ok: false, error: 'empty' }
+  let parsed
+  try { parsed = new URL(raw.trim()) } catch (error) { return { ok: false, error: 'invalid' } }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { ok: false, error: 'protocol' }
+  if (parsed.hostname === 'github.com' || parsed.hostname === 'www.github.com') {
+    const match = /^\/([^/]+)\/([^/]+)\/blob\/(.+)$/.exec(parsed.pathname)
+    if (match) {
+      const converted = new URL('https://raw.githubusercontent.com/' + match[1] + '/' + match[2] + '/' + match[3])
+      converted.search = ''
+      return { ok: true, url: converted.href }
+    }
+  }
+  if (parsed.hash) parsed.hash = ''
+  return { ok: true, url: parsed.href }
+}
+
+/**
+ * Validate a user room link. Only http(s), and never loopback / LAN / link-local hosts.
  * @returns {{ok: true, url: string} | {ok: false, error: 'empty'|'invalid'|'protocol'|'local', message: string}}
  */
 export function validateCustomUrl(raw) {
@@ -634,7 +690,9 @@ export function createEngine(options = {}) {
         mode = 'off'; intent = 'pause'; muted = null
       } else if (!visible) {
         mode = 'hidden'; intent = 'pause'; muted = null
-      } else if (decision.mode !== 'manual-play') {
+      } else {
+        // 规则驱动模式下，手动切换图层只改 position/pin，不改播放意图：
+        // 已暂停（例如收工后）手动拉来视频层仍保持暂停，只有规则脚本或页内原生播放可开始播放。
         const play = ruleIntent === 'play'
         intent = play ? 'play' : 'pause'
         muted = play ? (ruleMuted === null ? Boolean(prefs.autoMute) : ruleMuted) : null
@@ -774,7 +832,12 @@ export function createEngine(options = {}) {
   /** Rule scripts decide whether the guest plays or pauses (Tampermonkey-like behavior). */
   function setRulePlayback(intent, muted) {
     if (!ruleDriven || (intent !== 'play' && intent !== 'pause')) return false
-    const nextMuted = intent === 'play' && typeof muted === 'boolean' ? muted : null
+    // coffice.play() without an explicit muted flag means "start/keep playing, leave mute state
+    // alone". This makes an independent mute rule (e.g. 开工自动静音 calling play({muted:true}))
+    // order-independent with the generic auto-play rule; with no mute rule the default is unmuted.
+    const nextMuted = intent === 'play'
+      ? (typeof muted === 'boolean' ? muted : (ruleIntent === 'play' ? ruleMuted : null))
+      : null
     if (ruleIntent === intent && ruleMuted === nextMuted) return false
     ruleIntent = intent
     ruleMuted = nextMuted

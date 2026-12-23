@@ -121,10 +121,8 @@ test('rule-driven engine: manual pins, sessions and disabling', () => {
   const snap = () => engine.getSnapshot()
   engine.command('show')
   assert.equal(snap().position, 'video')
-  assert.equal(snap().mode, 'below-paused', 'manual layer switch preserves the paused state')
-  assert.equal(snap().intent, 'pause')
-  engine.setRulePlayback('play')
   assert.equal(snap().intent, 'play')
+  assert.equal(snap().mode, 'auto-play', 'entering the room manually starts playback')
   engine.command('hide')
   assert.equal(snap().intent, 'play', 'manual layer switch does not override rule playback intent')
   engine.setRulePlayback('pause')
@@ -147,6 +145,26 @@ test('rule-driven engine: manual pins, sessions and disabling', () => {
   engine.observe({ running: true })
   scheduler.fire()
   assert.equal(snap().position, 'session', 'autoSwitch off keeps the session layer')
+  engine.dispose()
+})
+
+test('rule-driven engine: manual entry plays even when an idle/done task was auto-paused', () => {
+  const scheduler = makeScheduler()
+  const engine = createEngine({ prefs: seeded(), scheduler, ruleDriven: true })
+  const snap = () => engine.getSnapshot()
+  engine.observe({ running: true })
+  scheduler.fire()
+  assert.equal(snap().position, 'video')
+  engine.setRulePlayback('play')
+  engine.observe({ running: false, phase: 'completed' })
+  scheduler.fire()
+  engine.setRulePlayback('pause') // 收工自动暂停
+  assert.equal(snap().position, 'session')
+  assert.equal(snap().intent, 'pause')
+  engine.command('show')
+  assert.equal(snap().position, 'video')
+  assert.equal(snap().intent, 'play', 'manual entry must be watchable after 收工自动暂停')
+  assert.equal(snap().mode, 'auto-play')
   engine.dispose()
 })
 
@@ -275,17 +293,31 @@ test('shipped Douyin example is ordinary seed data and its rules are editable sc
   assert.equal(existsSync(actionFile), true)
   const helper = readFileSync(actionFile, 'utf8')
   assert.ok(helper.includes('coffice.setAutoContinue'))
+  const skipAd = readFileSync(fileURLToPath(new URL('../seed/rooms/douyin/resources/douyin-skip-ad.user.js', import.meta.url)), 'utf8')
+  const skipLive = readFileSync(fileURLToPath(new URL('../seed/rooms/douyin/resources/douyin-skip-live.user.js', import.meta.url)), 'utf8')
+  const seedResources = { 'resources/douyin-actions.js': helper, 'resources/douyin-skip-ad.user.js': skipAd, 'resources/douyin-skip-live.user.js': skipLive }
+  for (const [id, label, helperSource] of [['douyin-skip-ad', '跳过广告', skipAd], ['douyin-skip-live', '跳过直播', skipLive]]) {
+    const rule = room.rules.basic.find((item) => item.id === id)
+    assert.ok(rule && rule.enabled && rule.name === label, 'simplified Douyin rule ships separately and enabled')
+    const meta = parseUserscript(helperSource)
+    assert.equal(meta.hasHeader, true)
+    assert.deepEqual(meta.meta.grants, ['none'], 'simplified skip script needs no privileged GM grants')
+    assert.equal(meta.meta.requires.length, 0, 'simplified skip script has no extra dependencies')
+    assert.ok(meta.meta.matches.includes('https://www.douyin.com/*'))
+    assert.doesNotThrow(() => new Function(helperSource), 'simplified skip script compiles as plain JavaScript')
+  }
+  assert.equal(room.rules.basic.some((rule) => rule.id === 'douyin-skip-ad-live'), false, 'combined rule is no longer installed')
   const rules = normalizeCustomRules({ douyin: room.rules }).douyin
   assert.equal(rules.working[0].type, 'script')
   assert.ok(rules.basic.some((rule) => rule.source.includes('setAutoContinue')))
-  const resolved = resolveRuleResources(rules.working[0].source, { 'resources/douyin-actions.js': helper })
+  const resolved = resolveRuleResources(rules.working[0].source, seedResources)
   assert.equal(resolved.ok, true)
   assert.ok(resolved.code.includes('function startDouyinPlayback'))
   for (const group of RULE_GROUPS) assert.ok(Array.isArray(rules[group]), group)
   // Every seed script must resolve its helper imports, including after and returnSession hooks.
   for (const rule of RULE_GROUPS.flatMap((group) => rules[group])) {
     if (rule.type !== 'script') continue
-    const checked = resolveRuleResources(rule.source, { 'resources/douyin-actions.js': helper })
+    const checked = resolveRuleResources(rule.source, seedResources)
     assert.equal(checked.ok, true, rule.name + ': ' + checked.error)
     if (/startDouyinPlayback|stopDouyinPlayback/.test(rule.source)) {
       assert.ok(checked.code.includes('function startDouyinPlayback'), rule.name)

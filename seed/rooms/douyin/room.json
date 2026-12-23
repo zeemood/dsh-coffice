@@ -54,6 +54,20 @@
         "name": "自动连播",
         "enabled": true,
         "source": "// 像篡改猴脚本一样在伴工室网页加载完成后执行。\n// 不想自动连播时把 true 改成 false，或直接禁用/删除这条规则。\ncoffice.setAutoContinue(true);\n"
+      },
+      {
+        "id": "douyin-skip-ad",
+        "type": "script",
+        "name": "跳过广告",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-skip-ad.user.js\n// 只跳过推荐流里的广告，不影响直播。\n"
+      },
+      {
+        "id": "douyin-skip-live",
+        "type": "script",
+        "name": "跳过直播",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-skip-live.user.js\n// 只跳过推荐流里的直播，不影响广告。\n"
       }
     ],
     "switchOn": [

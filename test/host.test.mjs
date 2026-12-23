@@ -5,7 +5,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { apply, validateRemoteResourceUrl } from '../src/host.js'
+import vm from 'node:vm'
+import {
+  apply,
+  validateRemoteResourceUrl,
+  wrapNativeEvalScript,
+  nativeLine,
+  NATIVE_EVAL_PREFIX,
+  NATIVE_EVAL_DEFERRED,
+} from '../src/host.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SEED = path.resolve(HERE, '..', 'seed')
@@ -236,4 +244,61 @@ test('GM storage is persisted per room/rule under profile .dsh-coffice/gm, with 
   const removedRoom = await h.request('POST', PREFIX + '/state', { ...state, rooms: [] })
   assert.equal(removedRoom.status, 200)
   assert.equal(fs.existsSync(path.join(h.stateDir, 'gm', 'douyin')), false)
+})
+
+test('native eval waits for a promise returned by guest code', async () => {
+  const posted = []
+  const context = vm.createContext({
+    window: { chrome: { webview: { postMessage(message) { posted.push(message) } } } },
+    Promise, JSON, String, Error, setTimeout, clearTimeout,
+  })
+  const script = `(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return JSON.stringify({ ok: true, effects: { autoContinue: true } });
+  })()`
+  const immediate = vm.runInContext(wrapNativeEvalScript(script, 7), context)
+  assert.equal(immediate, NATIVE_EVAL_DEFERRED)
+  assert.deepEqual(posted, [], 'the async result must not be mistaken for the placeholder')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(posted.length, 1)
+  assert.ok(posted[0].startsWith(NATIVE_EVAL_PREFIX))
+  const reply = JSON.parse(posted[0].slice(NATIVE_EVAL_PREFIX.length))
+  assert.equal(reply.id, 7)
+  assert.equal(reply.ok, true)
+  assert.equal(JSON.parse(reply.value), '{"ok":true,"effects":{"autoContinue":true}}')
+})
+
+test('native eval reports promise rejections as errors', async () => {
+  const posted = []
+  const context = vm.createContext({
+    window: { chrome: { webview: { postMessage(message) { posted.push(message) } } } },
+    Promise, JSON, String, Error, setTimeout, clearTimeout,
+  })
+  const immediate = vm.runInContext(wrapNativeEvalScript(`Promise.reject(new Error('guest rejected'))`, 9), context)
+  assert.equal(immediate, NATIVE_EVAL_DEFERRED)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(posted.length, 1)
+  const reply = JSON.parse(posted[0].slice(NATIVE_EVAL_PREFIX.length))
+  assert.equal(reply.id, 9)
+  assert.equal(reply.ok, false)
+  assert.equal(reply.error, 'guest rejected')
+})
+
+test('nativeLine keeps an eval pending on the WebView2 placeholder and completes on its deferred reply', () => {
+  const pending = new Map()
+  let resolved = null
+  let rejected = null
+  const timer = setTimeout(() => {}, 1000)
+  timer.unref()
+  pending.set(5, { resolve: (value) => { resolved = value }, reject: (error) => { rejected = error }, timer })
+  const host = { pending, messages: [], state: 'ready' }
+  nativeLine(host, 'eval-result 5 ' + Buffer.from(JSON.stringify(NATIVE_EVAL_DEFERRED)).toString('base64'))
+  assert.ok(host.pending.has(5), 'the placeholder must not settle the eval')
+  const result = '{"ok":true,"effects":{"autoContinue":true}}'
+  const reply = NATIVE_EVAL_PREFIX + JSON.stringify({ id: 5, ok: true, value: JSON.stringify(result) })
+  nativeLine(host, 'message ' + Buffer.from(reply).toString('base64'))
+  assert.equal(host.pending.has(5), false)
+  assert.equal(resolved, result)
+  assert.equal(rejected, null)
+  assert.deepEqual(host.messages, [], 'eval replies are not room console messages')
 })

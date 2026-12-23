@@ -5,6 +5,7 @@ export const DICT = {
     'panel.title': '伴工室',
     'panel.settings': '伴工室设置',
     'panel.openSettings': '打开伴工室设置',
+    'controls.refresh': '刷新伴工室网页',
 
     'status.off': '已关闭',
     'status.unsupported': '仅支持 DSH 桌面版',
@@ -190,6 +191,7 @@ export const DICT = {
     'panel.title': 'Coffice',
     'panel.settings': 'Coffice settings',
     'panel.openSettings': 'Open Coffice settings',
+    'controls.refresh': 'Reload Coffice page',
 
     'status.off': 'Off',
     'status.unsupported': 'Desktop DSH only',

@@ -258,7 +258,9 @@ export function buildUserscriptBootstrap(context) {
   function __dwbSend(payload) {
     try {
       payload.scriptId = __dwbScriptId;
-      console.log(__dwbPrefix + __dwbToken + '|' + JSON.stringify(payload));
+      var line = __dwbPrefix + __dwbToken + '|' + JSON.stringify(payload);
+      try { console.log(line); } catch (error) {}
+      try { if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') window.chrome.webview.postMessage(line); } catch (error) {}
     } catch (error) {}
   }
   function GM_getValue(key, defaultValue) {

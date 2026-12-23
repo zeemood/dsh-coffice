@@ -82,13 +82,15 @@ function statusInfo(snapshot, supported) {
   // never a property of the generic 伴工室 feature: a room may be a document, a dashboard, etc.
   const inRoom = snapshot.position === 'video'
   const phase = snapshot.phase
-  if (phase === 'waiting') return { text: t('status.waiting'), tone: 'paused', action: null }
-  if (phase === 'done') return { text: t('status.done'), tone: 'paused', action: null }
-  if (phase === 'error') return { text: t('status.failed'), tone: 'paused', action: null }
+  // The layer on top decides the primary label. A finished task can still be
+  // opened manually in the room; in that case the capsule must say 伴工室, not 已完成.
   if (inRoom) {
     if (phase === 'running') return { text: t('status.inRoomWorking'), tone: 'playing', action: null }
     return { text: t('status.inRoom'), tone: 'playing', action: null }
   }
+  if (phase === 'waiting') return { text: t('status.waiting'), tone: 'paused', action: null }
+  if (phase === 'done') return { text: t('status.done'), tone: 'paused', action: null }
+  if (phase === 'error') return { text: t('status.failed'), tone: 'paused', action: null }
   if (phase === 'running') return { text: t('status.sessionTopWorking'), tone: 'paused', action: null }
   return { text: t('status.idle'), tone: 'paused', action: null }
 }
@@ -199,7 +201,18 @@ export function apply(ctx) {
 
 function setupRuntime(ctx) {
   const bridge = desktopBridge()
-  const supported = bridge !== undefined
+  // On Windows Desktop the guest runs in our own WebView2 helper process. It gets a persistent
+  // profile directory, so Douyin login survives DSH restarts, and a real top-level HWND, so the
+  // page keeps wheel/keyboard/fullscreen input. Non-desktop environments keep the old capability.
+  let locationProtocol = ''
+  try { locationProtocol = String(globalThis.location && globalThis.location.protocol || '') } catch (error) {}
+  const nativeMode = locationProtocol === 'dsh-app:' && /Windows/i.test(String((globalThis.navigator && globalThis.navigator.userAgent) || ''))
+  const supported = bridge !== undefined || nativeMode
+  let savedDocumentTitle = document.title
+  if (!savedDocumentTitle || /^(?:DSH Coffice |NB(?:ERR)? |undefined$)/i.test(savedDocumentTitle)) {
+    savedDocumentTitle = 'DeepSeek Harness'
+    try { document.title = savedDocumentTitle } catch (error) {}
+  }
   const statusService = ctx.uiSession && ctx.uiSession.sessionStatus
   const rooms = createRoomRegistry({ validateUrl: validateCustomUrl })
   // There are NO built-in rooms. Every room, including the bundled Douyin example, comes from
@@ -259,7 +272,13 @@ function setupRuntime(ctx) {
   const actionBtn = dom('button', { type: 'button', className: 'dwb-action' })
   actionBtn.hidden = true
   const gear = dom('button', { type: 'button', className: 'dwb-gear', html: GEAR_ICON })
-  controls.append(capsule, actionBtn, gear)
+  const refreshBtn = dom('button', {
+    type: 'button',
+    className: 'dwb-gear',
+    html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
+  })
+  refreshBtn.hidden = true
+  controls.append(capsule, actionBtn, refreshBtn, gear)
   root.append(videoHost, veil)
   // Drop roots/controls left behind by an older hot-reloaded build that had no single-runtime handoff.
   try {
@@ -286,6 +305,7 @@ function setupRuntime(ctx) {
   controls.appendChild(dialog)
   let dialogOpen = false
   let dialogDispose = null
+  let toolOverlay = null
 
   // --- runtime variables ---------------------------------------------------------------------
   let host = null
@@ -603,12 +623,12 @@ function setupRuntime(ctx) {
     // Floating editors (new room / import / export / rule script). They are appended to <body> so
     // they can be reached from the main panel and from the title-bar dialog alike. Only while one
     // is open does it carry dialog semantics.
-    let toolOverlay = null
     let toolCleanup = null
     function closeTool() {
     if (toolCleanup) { try { toolCleanup() } catch (error) {} toolCleanup = null }
     if (toolOverlay) { try { toolOverlay.remove() } catch (error) {} }
     toolOverlay = null
+    if (!dialogOpen) { try { document.documentElement.removeAttribute('data-dsh-wb-overlay') } catch (error) {} }
     if (localeRemountPending) Promise.resolve().then(flushLocaleRemount)
     }
     function openTool(title) {
@@ -624,6 +644,7 @@ function setupRuntime(ctx) {
       overlay.addEventListener('keydown', (event) => { if (event.key === 'Escape') { if (event.stopPropagation) event.stopPropagation(); closeTool() } })
       document.body.appendChild(overlay)
       toolOverlay = overlay
+      try { document.documentElement.setAttribute('data-dsh-wb-overlay', 'on') } catch (error) {}
       return { body, overlay }
     }
 
@@ -1075,16 +1096,8 @@ function setupRuntime(ctx) {
         toggleRow('muteRoom', t('settings.muteRoom'), t('settings.muteRoomDesc')),
         enableNote))
 
-      const range = document.createElement('input')
-      range.type = 'range'; range.className = 'dwb-range'; range.id = fieldId('opacity')
-      range.min = String(OPACITY_MIN); range.max = String(OPACITY_MAX); range.step = '0.05'
-      range.addEventListener('input', () => { engine.setPrefs({ sessionOpacity: Number(range.value) }) })
-      const opacityValue = dom('span', { className: 'dwb-value' })
       wrap.appendChild(dom('div', { className: 'dwb-section' },
         dom('h3', { className: 'dwb-sectionTitle', text: t('settings.appearanceTitle') }),
-        dom('div', { className: 'dwb-row' },
-          dom('div', { className: 'dwb-rowText' }, dom('label', { className: 'dwb-rowLabel', htmlFor: range.id, text: t('settings.opacity') }), dom('span', { className: 'dwb-rowDesc', text: t('settings.opacityDesc') })),
-          dom('div', { className: 'dwb-inline' }, range, opacityValue)),
         dom('div', { className: 'dwb-row' },
           dom('div', { className: 'dwb-rowText' }, dom('span', { className: 'dwb-rowLabel', text: t('settings.shortcut') })),
           dom('div', { className: 'dwb-inline' }, dom('span', { className: 'dwb-kbd', text: 'Ctrl+Alt+D' })))))
@@ -1123,9 +1136,6 @@ function setupRuntime(ctx) {
           bind.source.disabled = !supported || !loaded || !hasRooms
           enableNote.hidden = !(supported && loaded && !hasRooms) && !workspaceError
           enableNote.textContent = workspaceError ? t('settings.loadError', { error: workspaceError }) : (loaded && !hasRooms ? t('settings.empty') : '')
-          range.disabled = !supported || !loaded
-          range.value = String(prefs.sessionOpacity)
-          opacityValue.textContent = Math.round(prefs.sessionOpacity * 100) + '%'
           bind.reloadBtn.disabled = !(supported && prefs.enabled)
         },
       }
@@ -1369,6 +1379,7 @@ function setupRuntime(ctx) {
   function openDialog() {
     if (dialogOpen) return
     dialogOpen = true
+    try { document.documentElement.setAttribute('data-dsh-wb-overlay', 'on') } catch (error) {}
     dialog.hidden = false
     dialog.setAttribute('role', 'dialog')
     dialog.setAttribute('aria-modal', 'true')
@@ -1376,6 +1387,7 @@ function setupRuntime(ctx) {
     dialogBody.textContent = ''
     dialogDispose = mountSettingsForm(dialogBody, 'dialog')
     try { closeBtn.focus() } catch (error) {}
+    try { if (host && host.webview && host.webview.syncLayout) host.webview.syncLayout() } catch (error) {}
   }
 
   function closeDialog() {
@@ -1387,6 +1399,8 @@ function setupRuntime(ctx) {
     dialog.removeAttribute('aria-label')
     if (dialogDispose) { try { dialogDispose() } catch (error) {} dialogDispose = null }
     try { dialogBody.textContent = '' } catch (error) {}
+    if (!toolOverlay) { try { document.documentElement.removeAttribute('data-dsh-wb-overlay') } catch (error) {} }
+    try { if (host && host.webview && host.webview.syncLayout) host.webview.syncLayout() } catch (error) {}
   }
 
   closeBtn.addEventListener('click', closeDialog)
@@ -1547,17 +1561,205 @@ function setupRuntime(ctx) {
     thisHost.audioMuteApplied = muted
   }
 
+  function nativeBounds() {
+    try {
+      const snapshot = engine.getSnapshot()
+      const show = supported && snapshot.enabled && snapshot.position === 'video'
+        && host && host.webview && host.webview.opened && !dialogOpen && !toolOverlay && !disposed
+        && document.visibilityState !== 'hidden' && document.hidden !== true
+      if (!show) return [0, 0, 0, 0]
+      const r = videoHost.getBoundingClientRect()
+      return [Math.max(0, Math.round(r.left)), Math.max(0, Math.round(r.top)), Math.max(0, Math.round(r.width)), Math.max(0, Math.round(r.height))]
+    } catch (error) { return [0, 0, 0, 0] }
+  }
+
+  // Adapter exposing the handful of Electron <webview> methods used by the playback code.
+  // Host owns the helper child process; this side only sends line commands and polls events.
+  function createNativeGuest(thisHost) {
+    const listeners = new Map()
+    let pollTimer = null
+    let polling = false
+    let titleBefore = ''
+    const guest = {
+      kind: 'native', url: '', muted: false, opened: false, disposed: false, remoteState: 'new',
+      domReady: false, failed: false, lastBounds: '', titleId: '',
+      addEventListener(name, handler, options) {
+        if (typeof handler !== 'function') return
+        const list = listeners.get(name) || []
+        list.push(handler)
+        listeners.set(name, list)
+        const signal = options && options.signal
+        if (signal) {
+          if (signal.aborted) list.splice(list.indexOf(handler), 1)
+          else signal.addEventListener('abort', () => {
+            const at = list.indexOf(handler)
+            if (at >= 0) list.splice(at, 1)
+          }, { once: true })
+        }
+      },
+      emit(name, event) {
+        for (const fn of [...(listeners.get(name) || [])]) {
+          try { fn.call(guest, event || {}) } catch (error) {}
+        }
+      },
+      getURL() { return guest.url },
+      loadURL(url) {
+        guest.url = String(url || '')
+        void hostRequest('/native', { action: 'navigate', url: guest.url }).then((response) => {
+          if (guest.disposed) return
+          if (!response || response.ok !== true) {
+            if (!guest.failed) { guest.failed = true; guest.emit('did-fail-load', { isMainFrame: true, errorCode: -1 }) }
+          }
+        })
+      },
+      reload() {
+        if (guest.disposed) return
+        void hostRequest('/native', { action: 'reload' })
+      },
+      setAudioMuted(muted) {
+        guest.muted = Boolean(muted)
+        if (!guest.disposed) void hostRequest('/native', { action: 'mute', muted: guest.muted })
+      },
+      executeJavaScript(code) {
+        if (guest.disposed) return Promise.reject(new Error('native guest closed'))
+        return hostRequest('/native', { action: 'eval', script: String(code || '') }).then((response) => {
+          if (!response || response.ok !== true) throw new Error(String(response && response.error || 'native eval failed'))
+          return response.value
+        })
+      },
+      focus() {},
+      restoreTitle() {
+        try {
+          if (document.title === 'DSH Coffice ' + guest.titleId) document.title = titleBefore || savedDocumentTitle
+        } catch (error) {}
+      },
+      syncLayout() {
+        if (guest.disposed || !guest.opened) return
+        const bounds = nativeBounds()
+        const key = bounds.join(',')
+        if (key === guest.lastBounds) return
+        const previous = guest.lastBounds
+        guest.lastBounds = key
+        void hostRequest('/native', { action: 'layout', bounds }).then((response) => {
+          if (guest.disposed) return
+          if (!response || response.ok !== true) {
+            if (guest.lastBounds === key) guest.lastBounds = previous
+          }
+        })
+      },
+      remove() {
+        if (guest.disposed) return
+        guest.disposed = true
+        if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null }
+        guest.restoreTitle()
+        void hostRequest('/native', { action: 'close' })
+      },
+      async poll() {
+        if (guest.disposed || polling || !guest.opened) return
+        polling = true
+        try {
+          guest.syncLayout()
+          const state = await hostRequest('/native', { action: 'poll' })
+          if (guest.disposed) return
+          if (!state || state.ok === false || state.state === 'closed') {
+            guest.restoreTitle()
+            if (!guest.failed) { guest.failed = true; guest.emit('did-fail-load', { isMainFrame: true, errorCode: -1 }) }
+            return
+          }
+          if (state.state !== 'starting') guest.restoreTitle()
+          if (typeof state.url === 'string' && state.url) guest.url = state.url
+          if (Array.isArray(state.messages)) {
+            for (const message of state.messages) guest.emit('console-message', { message: String(message || '') })
+          }
+          const previous = guest.remoteState
+          guest.remoteState = state.state
+          if (state.state === 'failed') {
+            if (!guest.failed) { guest.failed = true; guest.emit('did-fail-load', { isMainFrame: true, errorCode: -1 }) }
+            return
+          }
+          if (!guest.domReady) {
+            // The native helper does not have Electron's dom-ready event. Its first
+            // navigating/ready signal means the controller and document are now live, which
+            // is the point where the Electron flow marked the host ready and requested layout.
+            if ((state.state === 'loading' || state.state === 'ready') && (state.url || guest.url)) {
+              if (state.url) guest.url = state.url
+              guest.domReady = true
+              guest.syncLayout()
+              guest.emit('dom-ready', {})
+            }
+          } else {
+            if (state.state === 'loading' && previous !== 'loading') {
+              guest.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+            } else if (state.state === 'ready' && previous !== 'ready') {
+              guest.emit('did-finish-load', {})
+            }
+          }
+        } catch (error) {} finally { polling = false }
+      },
+    }
+    const snapshot = engine.getSnapshot()
+    const roomId = String(snapshot.prefs.source || '')
+    const url = String(snapshot.url || '')
+    if (!roomId || !/^https?:\/\//i.test(url)) {
+      thisHost.webview = guest
+      setTimeout(() => { if (!guest.disposed) { guest.failed = true; guest.emit('did-fail-load', { isMainFrame: true, errorCode: -1 }) } }, 0)
+      return guest
+    }
+    let titleId = ''
+    try {
+      if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') titleId = globalThis.crypto.randomUUID()
+    } catch (error) {}
+    if (!titleId) titleId = '00000000-0000-4000-8000-' + String(Date.now() % 1e12).padStart(12, '0')
+    guest.titleId = titleId
+    if (!/^DSH Coffice /i.test(document.title)) savedDocumentTitle = document.title
+    titleBefore = savedDocumentTitle
+    guest.titleBefore = titleBefore
+    document.title = 'DSH Coffice ' + titleId
+    void hostRequest('/native', { action: 'open', roomId, url, titleId }).then((response) => {
+      if (guest.disposed) return
+      if (!response || response.ok !== true) {
+        guest.restoreTitle()
+        guest.failed = true
+        guest.emit('did-fail-load', { isMainFrame: true, errorCode: -1 })
+        return
+      }
+      guest.opened = true
+      guest.remoteState = response.state || 'starting'
+      if (guest.remoteState !== 'starting') guest.restoreTitle()
+      pollTimer = setInterval(() => { void guest.poll() }, 220)
+      void guest.poll()
+    })
+    return guest
+  }
+
   function createWebview(thisHost, reservation) {
-    const webview = document.createElement('webview')
-    webview.className = 'dwb-webview'
-    webview.setAttribute('name', reservation.lease)
-    webview.setAttribute('partition', reservation.partition)
-    webview.setAttribute('allowpopups', '')
-    webview.setAttribute('useragent', UA)
-    webview.setAttribute('src', 'about:blank#' + reservation.lease)
+    let webview
+    if (nativeMode) {
+      webview = createNativeGuest(thisHost)
+    } else {
+      webview = document.createElement('webview')
+      webview.className = 'dwb-webview'
+      webview.setAttribute('name', reservation.lease)
+      webview.setAttribute('partition', reservation.partition)
+      webview.setAttribute('allowpopups', '')
+      webview.setAttribute('useragent', UA)
+      webview.setAttribute('src', 'about:blank#' + reservation.lease)
+    }
     thisHost.webview = webview
     const signal = thisHost.ac.signal
     const on = (name, handler) => webview.addEventListener(name, handler, { signal })
+
+    // Douyin's own keyboard shortcuts (Y = web fullscreen, Z = like, etc.) only fire while the
+    // guest has focus. Entering or leaving HTML fullscreen can move focus back to the embedder.
+    const refocusGuest = () => {
+      if (host !== thisHost || thisHost.disposed) return
+      setTimeout(() => {
+        if (host !== thisHost || thisHost.disposed) return
+        try { webview.focus() } catch (error) {}
+      }, 0)
+    }
+    on('enter-html-full-screen', refocusGuest)
+    on('leave-html-full-screen', refocusGuest)
 
     on('dom-ready', () => {
       if (host !== thisHost || thisHost.disposed) return
@@ -1686,7 +1888,7 @@ function setupRuntime(ctx) {
       } catch (error) { thisHost.offOpen = null }
     }
 
-    videoHost.appendChild(webview)
+    if (!nativeMode) videoHost.appendChild(webview)
   }
 
   function installGuestShortcut(thisHost) {
@@ -1705,7 +1907,7 @@ function setupRuntime(ctx) {
   }
 
   function startHost() {
-    if (host || !bridge || !supported) return
+    if (host || !supported || (!nativeMode && !bridge)) return
     const thisHost = {
       lease: null, webview: null, ac: new AbortController(), offOpen: null,
       ready: false, loaded: false, retryCount: 0, retryTimer: null, loadTimer: null,
@@ -1714,6 +1916,14 @@ function setupRuntime(ctx) {
     }
     host = thisHost
     engine.setHealth({ loading: true, error: null, hint: null, playing: false, muted: null })
+    if (nativeMode) {
+      thisHost.lease = 'native'
+      try { createWebview(thisHost, { lease: 'native', partition: 'persist:native' }) } catch (error) {
+        stopHost()
+        engine.setHealth({ loading: false, error: 'start', hint: null, playing: false, muted: null })
+      }
+      return
+    }
     let acquired
     try { acquired = bridge.acquire(currentWorkspaceKey()) } catch (error) {
       host = null
@@ -1746,7 +1956,10 @@ function setupRuntime(ctx) {
     const snapshot = engine.getSnapshot()
     if (!snapshot.enabled) return
     if (!host) { startHost(); return }
-    if (!host.ready) return
+    if (!host.ready || (nativeMode && host.webview && (host.webview.failed || host.webview.remoteState === 'failed' || host.webview.remoteState === 'closed'))) {
+      if (nativeMode) { stopHost(); startHost() }
+      return
+    }
     loadDesired(host)
   }
 
@@ -1815,6 +2028,7 @@ function setupRuntime(ctx) {
     if (action === 'retry') reloadGuest()
   })
   gear.addEventListener('click', () => { if (dialogOpen) closeDialog(); else openDialog() })
+  refreshBtn.addEventListener('click', () => reloadGuest())
 
   const onKeyDown = (event) => {
     if (event && event.key === 'Escape' && dialogOpen) {
@@ -1913,7 +2127,6 @@ function setupRuntime(ctx) {
       docEl.removeAttribute('data-dsh-wb-top')
     }
     paintFrame(layerWanted && snapshot.position === 'session')
-
     const info = statusInfo(snapshot, supported)
     capsule.hidden = !(supported && snapshot.enabled)
     capsule.dataset.tone = info.tone
@@ -1929,6 +2142,13 @@ function setupRuntime(ctx) {
     }
     gear.title = t('panel.openSettings')
     gear.setAttribute('aria-label', t('panel.openSettings'))
+    // The browser (web) build has no usable guest, so do not leave a dead settings button
+    // floating over DSH's title bar. Desktop builds get a dedicated reload-page button beside it.
+    gear.hidden = !supported
+    refreshBtn.hidden = !(supported && nativeMode && snapshot.enabled)
+    refreshBtn.title = t('controls.refresh')
+    refreshBtn.setAttribute('aria-label', t('controls.refresh'))
+    try { if (host && host.webview && host.webview.syncLayout) host.webview.syncLayout() } catch (error) {}
   }
 
   // --- 伴工规则：网页脚本与本机命令的触发 ----------------------------------------------------
@@ -2246,7 +2466,11 @@ function setupRuntime(ctx) {
         // 也要触发“回到会话后”规则，让“回会话后继续看”在会话层下面重新开播。
         const resumedPinnedSession = snapshot.phase === 'running' && layerPosition === 'session'
           && snapshot.pins === 'session' && previousPins !== 'session'
-        if ((previousLayer === 'video' && layerPosition === 'session') || resumedPinnedSession) triggerCategory(snapshot, 'returnSession')
+        // 「回到会话后」只响应用户手动切回工位（pins === 'session'）。收工后自动从视频层退回
+        // 工位属于「结束后」的收尾流程：此时是否继续播放只由「收工自动暂停」等结束后规则决定，
+        // 不能再触发「回会话后暂停播放」，否则关闭收工自动暂停也无法继续听。
+        const manualReturnToSession = previousLayer === 'video' && layerPosition === 'session' && snapshot.pins === 'session'
+        if (manualReturnToSession || resumedPinnedSession) triggerCategory(snapshot, 'returnSession')
       }
     }
     lastRulePhase = snapshot.phase
@@ -2317,3 +2541,5 @@ function setupRuntime(ctx) {
     unmountProbe,
   }
 }
+
+// Rebuild fingerprint: split Douyin ad/live skip rules.

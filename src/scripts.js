@@ -139,6 +139,7 @@ export function buildShortcutScript(token) {
         event.preventDefault();
         if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
         try { console.log(emit); } catch (error) {}
+        try { if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') window.chrome.webview.postMessage(emit); } catch (error) {}
       } catch (error) {}
     };
     window.__dshWorkBackdropShortcutInstalled = true;
@@ -198,7 +199,9 @@ export function buildRuleScript(source, context = {}, options = {}) {
     try {
       const payload = { roomId: __gmRoute.roomId, ruleId: __gmRoute.ruleId, op: op, key: key === undefined ? '' : String(key) };
       if (op === 'set') payload.value = value;
-      console.log(__gmToken + JSON.stringify(payload));
+      const line = __gmToken + JSON.stringify(payload);
+      try { console.log(line); } catch (error) {}
+      try { if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') window.chrome.webview.postMessage(line); } catch (error) {}
     } catch (error) {}
   }
   function GM_getValue(key, defaultValue) {

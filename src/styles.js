@@ -2,25 +2,10 @@
 // Everything is namespaced with the dwb- prefix, except the html/body/#root hooks guarded by data-dsh-wb.
 
 export const STYLES = `
+/* The video host starts at the sidebar's right edge, so #root can stay in its normal stacking
+   order. Never raise #root above the webview: that made Chromium hit-test wheel/keyboard events
+   against the transparent DSH root instead of the guest page, especially after HTML fullscreen. */
 html[data-dsh-wb="on"] #root { position: relative; z-index: 3; }
-/* The titlebar controls now live in DSH's overlay slot inside #root, which is a stacking context.
-   While the opaque video layer is on top, lift that context above the video host and leave only
-   our controls subtree visible: the titlebar capsule/gear and the settings dialog stay clickable
-   over the video, every other DSH element stays hidden behind it. */
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root {
-  z-index: 2147482500;
-  pointer-events: none !important;
-}
-/* Some DSH sidebar headings declare visibility: visible themselves, so hide every descendant
-   explicitly (a plain inherited hide is not enough) and then re-enable only our controls. */
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root * { visibility: hidden !important; }
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root .dwb-controlsHost,
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root .dwb-controlsHost *,
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root [data-dsh-wb-sidebar="1"],
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root [data-dsh-wb-sidebar="1"] * { visibility: visible !important; }
-/* The DSH sidebar stays visible and interactive above the video layer. A click inside it
-   switches back to the session layer (see onSidebarPointer). */
-html[data-dsh-wb="on"][data-dsh-wb-top="video"] #root [data-dsh-wb-sidebar="1"] { pointer-events: auto !important; }
 html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { --dsw-alias-bg-base: transparent !important; }
 html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { background-color: transparent !important; }
 
@@ -42,6 +27,12 @@ html[data-dsh-wb="on"][data-dsh-wb-translucent="on"] body { background-color: tr
 #dsh-coffice-root[data-layer="on"][data-position="video"] .dwb-video-host {
   z-index: 2147482000;
   pointer-events: auto;
+}
+/* Native WebView2 hides itself for dialogs; drop the empty in-page placeholder below DSH too,
+   otherwise its opaque black surface still covers the settings card. */
+html[data-dsh-wb-overlay="on"] #dsh-coffice-root[data-layer="on"] .dwb-video-host {
+  z-index: 1;
+  pointer-events: none;
 }
 .dwb-video-host webview {
   display: flex;
@@ -116,7 +107,7 @@ body[data-ds-dark-theme] .dwb-veil { background: rgb(21 21 23 / var(--wb-opacity
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.dwb-capsule[hidden], .dwb-action[hidden] { display: none; }
+.dwb-capsule[hidden], .dwb-action[hidden], .dwb-gear[hidden] { display: none; }
 .dwb-dot {
   flex: 0 0 auto;
   width: 8px; height: 8px;

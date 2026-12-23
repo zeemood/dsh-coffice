@@ -13,7 +13,7 @@ export const USERSCRIPT_SOURCE_MAX = 120000
 export const USERSCRIPT_MAX_COUNT = 30
 export const ROOM_RULES_MAX_ROOMS = 24
 export const ROOM_RULES_MAX_FIELDS = 32
-export const RULE_SOURCE_MAX = 60000
+export const RULE_SOURCE_MAX = 512000
 export const COMMAND_MAX_LENGTH = 2000
 export const MAX_CUSTOM_RULES_PER_GROUP = 24
 export const MAX_PACKS = 16
@@ -805,6 +805,12 @@ export function createEngine(options = {}) {
     if (target === null) return
     if (target === 'video') {
       pins = 'video'
+      // Entering the room manually is an explicit request to watch, whether the
+      // conversation is idle or a finished task had auto-paused the video.
+      if (ruleDriven) {
+        ruleIntent = 'play'
+        ruleMuted = null
+      }
     } else {
       pins = 'session'
       autoPosition = 'session'

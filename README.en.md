@@ -21,19 +21,21 @@ The plugin ships with an editable Douyin example you can try right away, and can
 
 ## Installation
 
-Coffice has not been published to a plugin registry yet. Install it from source as a local plugin:
+Coffice has not been published to a plugin registry yet. Get the source from GitHub and install it as a local plugin:
 
 1. You need DSH Desktop `^0.3.0-rc.2` and Node.js `>= 22.19.0` to build it.
-2. In the project directory, run:
+2. Clone the repository and build:
 
    ```sh
+   git clone https://github.com/zeemood/dsh-coffice.git
+   cd dsh-coffice
    npm install
    npm run build
    ```
 
 3. In DSH's plugin manager, add this directory (the folder containing `package.json`) as a local plugin, then enable **Coffice**.
 
-`lib/` is included in the build output, so no extra service needs to be started. On first run, the example Coffice is written into the current profile.
+`lib/` and the Windows-native view binaries are included in the repository, so no extra service needs to be started. On first run, the example Coffice is written into the current profile.
 
 ## Usage
 
@@ -44,14 +46,14 @@ Open **Coffice** in the sidebar to reach its settings. The tabs at the top switc
   - **Auto-enter while working**: shows Coffice when the current chat starts working. Turning it off still leaves manual switching available.
   - **Focus mode**: stops automatic switching without affecting manual switching or the shortcut.
   - **Mute Coffice**: mutes pages only, not DSH notifications.
-  - **Session layer opacity**, the **Toggle shortcut** (fixed to `Ctrl+Alt+D`), **Back to session**, and **Reload**.
+   - The **Toggle shortcut** (fixed to `Ctrl+Alt+D`), **Back to session**, and **Reload**.
 - **Current Coffice**
   - **Edit** its name and URL, **Export .zip** to share it, or **Delete** it. Deleting also removes its rules, resources, and related services.
   - Each rule group has its own switch, and every rule can be enabled or disabled independently.
   - Click **?** next to a group title for a short explanation of that group's rules.
   - **Resources** hold reusable script snippets or text files for the Coffice. Rules reference them through `@require`.
 
-The webpage view uses its own browser partition, so some sites may ask you to sign in inside Coffice. If the Coffice's page is unavailable, your conversation is unaffected.
+The webpage view uses a dedicated browser data directory, so some sites may ask you to sign in inside Coffice. If the Coffice's page is unavailable, your conversation is unaffected.
 
 ## Rules
 
@@ -61,7 +63,7 @@ A rule runs only when the master switch is on, its group is enabled, and the ind
 | --- | --- | --- |
 | **While working** | The current chat starts working and Coffice is above the conversation layer. If the page is still loading, the rules catch up after it loads. | Start playback, mute, enlarge a video |
 | **After work** | A round changes from working or waiting to done or error. | Pause playback, tidy the page |
-| **Back in session** | Coffice gives the session layer its place back: an approval or question, an error, a finished turn, auto-enter turned off, another automatic return, or a manual switch. Also applies when you return to the same chat that is still working. | Keep playing underneath the session |
+| **Back in session** | **Only a manual return to the session:** click the top capsule, use the toggle shortcut, open Coffice from the sidebar, or return to the same chat while it is still working. Automatic returns after work finishes, asks for approval or a question, or errors do not trigger this group. | Continue or pause playback after a manual return (use After work to decide whether to pause when work ends) |
 | **Basic rules** | Scripts run on every page load. Commands ask for confirmation when the master switch or this group is turned on. Scripts also run immediately when the group is turned on. | Autoplay next, page enhancements |
 | **On enable** | The master switch changes from off to on. Runs once. | Check the page, prepare playback |
 

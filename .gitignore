@@ -1,0 +1,5 @@
+node_modules/
+.scratch/
+*-crop.png
+.DS_Store
+Thumbs.db

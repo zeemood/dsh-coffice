@@ -4,6 +4,8 @@
 
 # Coffice
 
+> **On the clock? Drop by my Coffice.**
+
 > Coffice is the English name of 伴工室.
 
 Coffice is a companion for DeepSeek Harness Desktop. While the agent in your current chat is working, Coffice opens an interactive webpage behind the conversation. When a round finishes or needs your input, it pauses the page and gives the session layer back to you. You decide when the page appears, plays, pauses, or mutes through your own rules.

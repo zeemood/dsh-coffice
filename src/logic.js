@@ -210,15 +210,26 @@ export function normalizeUserRooms(raw) {
     if (!validRoomId(item.id) || seen.has(item.id)) continue
     const checked = validateCustomUrl(typeof item.url === 'string' ? item.url : '')
     if (!checked.ok) continue
+    // A room contributed live by another DSH host plugin is the only kind allowed to
+    // navigate to loopback. The marker and localUrl come from Coffice's host state;
+    // room files, room packs and the manual URL form never populate them.
+    const provider = item.provider === true
+    const live = provider ? validateProviderLocalUrl(item.localUrl) : null
+    if (provider && !live.ok) continue
     let label = plainText(item.label, 40)
     if (!label) label = new URL(checked.url).hostname.replace(/^www\./, '').slice(0, 40)
     seen.add(item.id)
-    out.push({
+    const room = {
       id: item.id, label, url: checked.url, desc: plainText(item.desc, 200),
       login: item.login === true,
       ruleGroups: normalizeRuleGroups(item.ruleGroups),
       resources: normalizeResources(item.resources),
-    })
+    }
+    if (provider) {
+      room.provider = true
+      room.localUrl = live.url
+    }
+    out.push(room)
   }
   return out
 }
@@ -349,7 +360,9 @@ export function exportRoomPack(prefs, roomId) {
  */
 export function workspaceToStored(prefs) {
   const p = normalizePrefs(prefs)
-  const rooms = p.userRooms.map((room) => ({
+  // Provider rooms are live registrations from other plugins, not user data. Their
+  // navigation URL lives only for this run, so never write them into room.json.
+  const rooms = p.userRooms.filter((room) => room.provider !== true).map((room) => ({
     format: 'dsh-coffice.room.v2',
     id: room.id, label: room.label, desc: room.desc, url: room.url,
     login: room.login === true,
@@ -357,7 +370,7 @@ export function workspaceToStored(prefs) {
     rules: p.customRules[room.id] || { working: [], after: [], returnSession: [], basic: [] },
     resources: normalizeResources(room.resources),
   }))
-  const ids = new Set(rooms.map((room) => room.id))
+  const ids = new Set(p.userRooms.map((room) => room.id))
   const source = ids.has(p.source) ? p.source : (rooms[0] ? rooms[0].id : '')
   return {
     settings: {
@@ -394,6 +407,10 @@ export function workspaceFromStored(data) {
     if (!item || typeof item !== 'object' || !validRoomId(item.id)) continue
     if (rooms.some((room) => room.id === item.id)) continue
     const room = { id: item.id, label: item.label, url: item.url, desc: item.desc, login: item.login === true, ruleGroups: normalizeRuleGroups(item.ruleGroups), resources: normalizeResources(item.resources) }
+    if (item.provider === true) {
+      room.provider = true
+      room.localUrl = item.localUrl
+    }
     rooms.push(room)
     customRules[item.id] = item.rules && typeof item.rules === 'object' ? item.rules : (item.customRules && typeof item.customRules === 'object' ? item.customRules : {})
   }
@@ -534,12 +551,30 @@ export function validateCustomUrl(raw) {
   return { ok: true, url: u.href }
 }
 
+/**
+ * A DSH host plugin may contribute a live room whose actual page is served on loopback.
+ * This is intentionally narrower than validateCustomUrl: only an explicit loopback host,
+ * no embedded credentials, and only when the host marked the room as a provider room.
+ */
+export function validateProviderLocalUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return { ok: false, error: 'empty' }
+  let u
+  try { u = new URL(raw.trim()) } catch (error) { return { ok: false, error: 'invalid' } }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, error: 'protocol' }
+  if (u.username || u.password) return { ok: false, error: 'credentials' }
+  const host = u.hostname.toLowerCase()
+  if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) return { ok: false, error: 'remote' }
+  return { ok: true, url: u.href }
+}
+
 /** Effective URL the guest should load, or null when a custom link is invalid (keep the previous page). */
 export function resolveUrl(prefs) {
   // Every room, including the example Douyin room, comes from the profile's .dsh-coffice
   // workspace; there are no hard-coded rooms to fall back to.
   if (!prefs || !Array.isArray(prefs.userRooms)) return null
-  return prefs.userRooms.find((room) => room.id === prefs.source) ? prefs.userRooms.find((room) => room.id === prefs.source).url : null
+  const room = prefs.userRooms.find((item) => item.id === prefs.source)
+  if (!room) return null
+  return room.provider === true && room.localUrl ? room.localUrl : room.url
 }
 
 /** Match the layer-toggle shortcut (Ctrl+Alt+D) on a host KeyboardEvent-like object. */

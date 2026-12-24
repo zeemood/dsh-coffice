@@ -84,6 +84,109 @@ test('first GET /state copies the seed exactly once and creates profile .dsh-cof
   assert.equal(JSON.parse(fs.readFileSync(roomFile, 'utf8')).label, '我的抖音')
 })
 
+test('host-issued provider rooms survive state saves without writing loopback links to disk', async (t) => {
+  const key = Symbol.for('dsh-coffice.room-providers.v1')
+  const previous = globalThis[key]
+  const live = 'http://127.0.0.1:43117/s/token/'
+  globalThis[key] = [
+    ...(Array.isArray(previous) ? previous.filter((entry) => entry?.id !== 'hongguo') : []),
+    { id: 'hongguo', label: '红果短剧', desc: '测试房间', url: 'http://hongguo.dsh-coffice.invalid/', getLiveUrl: () => live },
+  ]
+  t.after(() => {
+    if (previous === undefined) delete globalThis[key]
+    else globalThis[key] = previous
+  })
+  const h = mount(t)
+  const state = (await h.request('GET', PREFIX + '/state')).body
+  const room = state.rooms.find((item) => item.id === 'hongguo')
+  assert.equal(room.provider, true)
+  assert.equal(room.localUrl, live)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(h.stateDir, 'rooms', 'douyin', 'room.json'), 'utf8')).provider, undefined)
+  // A provider id must keep its selection even though no room directory is written for it.
+  state.settings.enabled = true
+  state.settings.source = 'hongguo'
+  const saved = await h.request('POST', PREFIX + '/state', state)
+  assert.equal(saved.status, 200)
+  assert.equal(saved.body.settings.source, 'hongguo')
+  assert.equal(saved.body.settings.enabled, true)
+  assert.equal(saved.body.rooms.find((item) => item.id === 'hongguo').localUrl, live)
+  assert.equal(fs.existsSync(path.join(h.stateDir, 'rooms', 'hongguo')), false)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(h.stateDir, 'settings.json'), 'utf8')).source, 'hongguo')
+
+  // A hand-written room.json can look like a provider, but the host must never treat it as one.
+  const forgedDir = path.join(h.stateDir, 'rooms', 'hongguo')
+  fs.mkdirSync(forgedDir, { recursive: true })
+  fs.writeFileSync(path.join(forgedDir, 'room.json'), JSON.stringify({
+    format: 'dsh-coffice.room.v2', id: 'hongguo', label: '伪造房间',
+    url: 'https://example.com/', provider: true, localUrl: live,
+  }), 'utf8')
+  const overridden = (await h.request('GET', PREFIX + '/state')).body.rooms.find((item) => item.id === 'hongguo')
+  assert.equal(overridden.label, '红果短剧', 'the live provider overrides a same-id disk room')
+  assert.equal(overridden.localUrl, live)
+  globalThis[key] = globalThis[key].filter((entry) => entry.id !== 'hongguo')
+  const uninstalled = (await h.request('GET', PREFIX + '/state')).body.rooms.find((item) => item.id === 'hongguo')
+  assert.equal(uninstalled.label, '伪造房间')
+  assert.equal(uninstalled.provider, undefined)
+  assert.equal(uninstalled.localUrl, undefined)
+  assert.equal(uninstalled.url, 'https://example.com/')
+})
+
+test('the global switch drives optional provider services before the state response is sent', async (t) => {
+  const key = Symbol.for('dsh-coffice.room-providers.v1')
+  const previous = globalThis[key]
+  const live = 'http://127.0.0.1:43117/s/token/'
+  const calls = []
+  let active = true
+  globalThis[key] = [
+    ...(Array.isArray(previous) ? previous.filter((entry) => entry?.id !== 'hongguo') : []),
+    {
+      id: 'hongguo', label: '红果短剧', desc: '测试房间', url: 'http://hongguo.dsh-coffice.invalid/',
+      // A stopped provider may keep its last URL so the room stays visible while Coffice is off.
+      getLiveUrl: () => live,
+      async setActive(next) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        calls.push(next)
+        active = next
+      },
+    },
+  ]
+  t.after(() => {
+    if (previous === undefined) delete globalThis[key]
+    else globalThis[key] = previous
+  })
+  const h = mount(t)
+
+  const first = await h.request('GET', PREFIX + '/state')
+  assert.equal(first.status, 200)
+  assert.deepEqual(calls, [false], 'a default-off profile pauses the provider on its first read')
+  assert.equal(active, false)
+  assert.equal(first.body.rooms.find((room) => room.id === 'hongguo').localUrl, live)
+
+  first.body.settings.enabled = true
+  first.body.settings.source = 'hongguo'
+  const on = await h.request('POST', PREFIX + '/state', first.body)
+  assert.equal(on.status, 200)
+  assert.deepEqual(calls, [false, true])
+  assert.equal(active, true)
+  assert.equal(on.body.settings.enabled, true)
+  assert.equal(on.body.settings.source, 'hongguo')
+  assert.equal(on.body.rooms.find((room) => room.id === 'hongguo').localUrl, live)
+
+  on.body.settings.enabled = false
+  const off = await h.request('POST', PREFIX + '/state', on.body)
+  assert.equal(off.status, 200)
+  assert.deepEqual(calls, [false, true, false])
+  assert.equal(active, false)
+  assert.equal(off.body.settings.enabled, false)
+
+  // Rapid changes are serialized, so the final provider state matches the last write.
+  const enabling = h.request('POST', PREFIX + '/state', { ...off.body, settings: { ...off.body.settings, enabled: true } })
+  const disabling = h.request('POST', PREFIX + '/state', off.body)
+  await Promise.all([enabling, disabling])
+  assert.deepEqual(calls.slice(-2), [true, false])
+  assert.equal(active, false)
+})
+
 test('mutating endpoints require JSON content-type; state survives a host re-apply', async (t) => {
   const h = mount(t)
   const state = (await h.request('GET', PREFIX + '/state')).body

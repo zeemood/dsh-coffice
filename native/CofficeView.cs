@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.IO;
@@ -53,6 +54,11 @@ internal static class CofficeView {
     static bool reloadRequested;
     static bool suspendPending;
     static bool? muteBeforePark;
+    static string startupWanted = "";
+    static string startupAttempted = "";
+    static bool startupHasAttempted;
+    static bool startupApplying;
+    static readonly List<string> startupScriptIds = new List<string>();
 
     static void Say(string line) {
         Note("say " + line);
@@ -239,6 +245,12 @@ internal static class CofficeView {
     static void Command(string line) {
         if (closing) return;
         if (line == null || line == "close") { Finish(null); return; }
+        if (line.StartsWith("startup ", StringComparison.Ordinal)) {
+            try {
+                QueueStartup(Decode(line.Substring(8)));
+            } catch (Exception ex) { Say("startup-error " + Encode("Startup command: " + ex.Message)); }
+            return;
+        }
         if (line.StartsWith("mute ", StringComparison.Ordinal)) {
             try { if (currentView != null) currentView.IsMuted = line.Substring(5).Trim() == "1"; } catch (Exception) { }
             return;
@@ -306,6 +318,43 @@ internal static class CofficeView {
         } catch (Exception ex) {
             Say("eval-error " + requestId + " " + Encode(ex.Message));
         }
+    }
+
+    // WebView2 can register exactly one script per document-created event. Replace older
+    // registrations serially: a command can arrive while Add/Remove is still awaiting.
+    static async Task FlushStartupAsync() {
+        if (closing || currentView == null || startupApplying) return;
+        startupApplying = true;
+        try {
+            while (!closing && currentView != null) {
+                var desired = startupWanted;
+                if (startupHasAttempted && desired == startupAttempted) return;
+                startupHasAttempted = true;
+                startupAttempted = desired;
+                try {
+                    var oldIds = startupScriptIds.ToArray();
+                    startupScriptIds.Clear();
+                    foreach (var oldId in oldIds) {
+                        try { currentView.RemoveScriptToExecuteOnDocumentCreated(oldId); }
+                        catch (Exception) { }
+                    }
+                    if (closing) return;
+                    if (desired.Length > 0) {
+                        var id = await currentView.AddScriptToExecuteOnDocumentCreatedAsync(desired);
+                        if (closing) return;
+                        startupScriptIds.Add(id);
+                    }
+                } catch (Exception ex) {
+                    if (!closing) Say("startup-error " + Encode(ex.Message));
+                }
+            }
+        } finally { startupApplying = false; }
+    }
+
+    static void QueueStartup(string script) {
+        startupWanted = script ?? "";
+        if (closing || currentView == null || startupApplying) return;
+        var ignored = FlushStartupAsync();
     }
 
     static async void Start(string id) {
@@ -418,6 +467,9 @@ internal static class CofficeView {
                 if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited ||
                     e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited) Say("error " + Encode(e.ProcessFailedKind.ToString()));
             };
+            step = "WebView2 document-start";
+            await FlushStartupAsync();
+            if (closing) return;
             view.Navigate(homeUrl);
         } catch (Exception ex) {
             var win32 = ex as Win32Exception;
@@ -431,11 +483,12 @@ internal static class CofficeView {
     [STAThread]
     static int Main(string[] args) {
         Guid id;
-        if (args.Length != 3 || !Guid.TryParseExact(args[0], "D", out id)) return 2;
+        if ((args.Length != 3 && args.Length != 4) || !Guid.TryParseExact(args[0], "D", out id)) return 2;
         helperId = args[0];
         try {
             homeUrl = Decode(args[1]);
             profileRoot = Decode(args[2]);
+            if (args.Length == 4) startupWanted = File.ReadAllText(Decode(args[3]), Encoding.UTF8);
             Uri home;
             if (!Uri.TryCreate(homeUrl, UriKind.Absolute, out home) || (home.Scheme != "https" && home.Scheme != "http")) return 3;
             homeHost = home.IdnHost;

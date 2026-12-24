@@ -12,6 +12,7 @@ const PLAY_RETRY_MS = 1800
 const PAUSE_TICK_MS = 900
 const LOAD_WATCHDOG_MS = 20000
 const RELOAD_DELAY_MS = 1200
+const DOCUMENT_START_MAX_CHARS = 4 * 1024 * 1024
 
 let translate = (key) => DICT.zh[key] || key
 
@@ -42,6 +43,10 @@ function parseResult(raw) {
     try { return JSON.parse(raw) } catch (error) { return null }
   }
   return raw && typeof raw === 'object' ? raw : null
+}
+
+function warnStartupError(message, detail) {
+  try { console.warn('[dsh-coffice] document-start script: ' + message, detail === undefined ? '' : detail) } catch (error) {}
 }
 
 /** Create a DOM element. attrs: className, text, html, on<event>, or any setAttribute name. */
@@ -230,7 +235,16 @@ function setupRuntime(ctx) {
     // throughout the sync, then drop only rooms which really disappeared.
     const before = rooms.list().map((room) => room.id)
     for (const room of want.values()) {
-      try { rooms.register({ ...room, builtin: false, login: room.login === true }) } catch (error) {}
+      try {
+        rooms.register({
+          ...room,
+          builtin: false,
+          login: room.login === true,
+          // Only host-issued provider rooms carry localUrl (validated in workspaceFromStored);
+          // registry URL checks and the settings editor still see the public virtual URL.
+          resolveUrl: room.provider === true ? () => room.localUrl : undefined,
+        })
+      } catch (error) {}
     }
     for (const id of before) {
       if (!want.has(id)) rooms.unregister(id)
@@ -1584,6 +1598,10 @@ function setupRuntime(ctx) {
     let pollTimer = null
     let polling = false
     let titleBefore = ''
+    let startupAppliedKey = null
+    let startupBusy = false
+    let startupPending = false
+    let startupErrorSeen = ''
     const guest = {
       kind: 'native', url: '', muted: false, opened: false, disposed: false, remoteState: 'new',
       domReady: false, failed: false, lastBounds: '', titleId: '',
@@ -1609,6 +1627,10 @@ function setupRuntime(ctx) {
       getURL() { return guest.url },
       loadURL(url) {
         guest.url = String(url || '')
+        // Navigation can finish before the next poll. Mark the transition before
+        // sending it, otherwise the next snapshot may already be "ready" again
+        // and the did-finish-load event is lost.
+        guest.remoteState = 'loading'
         void hostRequest('/native', { action: 'navigate', url: guest.url }).then((response) => {
           if (guest.disposed) return
           if (!response || response.ok !== true) {
@@ -1618,6 +1640,9 @@ function setupRuntime(ctx) {
       },
       reload() {
         if (guest.disposed) return
+        // Same polling race as loadURL: a same-URL reload may go ready ->
+        // loading -> ready between two polls.
+        guest.remoteState = 'loading'
         void hostRequest('/native', { action: 'reload' })
       },
       setAudioMuted(muted) {
@@ -1631,6 +1656,7 @@ function setupRuntime(ctx) {
           return response.value
         })
       },
+      syncStartup() { void syncStartup() },
       focus() {},
       restoreTitle() {
         try {
@@ -1675,6 +1701,11 @@ function setupRuntime(ctx) {
           if (Array.isArray(state.messages)) {
             for (const message of state.messages) guest.emit('console-message', { message: String(message || '') })
           }
+          const startupError = typeof state.startupError === 'string' ? state.startupError : ''
+          if (startupError && startupError !== startupErrorSeen) {
+            startupErrorSeen = startupError
+            warnStartupError('WebView2 registration failed', startupError)
+          } else if (!startupError) startupErrorSeen = ''
           const previous = guest.remoteState
           guest.remoteState = state.state
           if (state.state === 'failed') {
@@ -1701,6 +1732,66 @@ function setupRuntime(ctx) {
         } catch (error) {} finally { polling = false }
       },
     }
+
+    async function prepareStartupPlan() {
+      for (;;) {
+        if (guest.disposed) return null
+        const current = engine.getSnapshot()
+        const key = documentStartFingerprint(current)
+        let code = ''
+        try {
+          code = await compileDocumentStartScript(current)
+        } catch (error) {
+          warnStartupError('compile failed', error)
+          return { key, code: '' }
+        }
+        if (guest.disposed) return null
+        if (documentStartFingerprint(engine.getSnapshot()) !== key) continue
+        if (code.length > DOCUMENT_START_MAX_CHARS) {
+          warnStartupError('compiled script exceeds native limit', code.length)
+          code = ''
+        }
+        return { key, code }
+      }
+    }
+
+    async function syncStartup() {
+      if (guest.disposed || !guest.opened) return
+      if (startupBusy) { startupPending = true; return }
+      startupBusy = true
+      try {
+        for (;;) {
+          startupPending = false
+          if (guest.disposed || !guest.opened) return
+          const current = engine.getSnapshot()
+          const key = documentStartFingerprint(current)
+          if (key === startupAppliedKey) return
+          let code = ''
+          try {
+            code = await compileDocumentStartScript(current)
+          } catch (error) {
+            warnStartupError('compile failed', error)
+            return
+          }
+          if (guest.disposed || !guest.opened) return
+          if (documentStartFingerprint(engine.getSnapshot()) !== key) continue
+          if (code.length > DOCUMENT_START_MAX_CHARS) {
+            warnStartupError('compiled script exceeds native limit', code.length)
+            return
+          }
+          const response = await hostRequest('/native', { action: 'startup', script: code })
+          if (guest.disposed || !guest.opened) return
+          if (!response || response.ok !== true) {
+            warnStartupError('registration update failed', response && response.error || 'Host unavailable')
+            return
+          }
+          startupAppliedKey = key
+          if (startupPending || documentStartFingerprint(engine.getSnapshot()) !== key) continue
+          return
+        }
+      } finally { startupBusy = false }
+    }
+
     const snapshot = engine.getSnapshot()
     const roomId = String(snapshot.prefs.source || '')
     const url = String(snapshot.url || '')
@@ -1719,7 +1810,13 @@ function setupRuntime(ctx) {
     titleBefore = savedDocumentTitle
     guest.titleBefore = titleBefore
     document.title = 'DSH Coffice ' + titleId
-    void hostRequest('/native', { action: 'open', roomId, url, titleId }).then((response) => {
+    void (async () => {
+      let plan = null
+      try { plan = await prepareStartupPlan() } catch (error) { warnStartupError('compile failed', error) }
+      if (guest.disposed) return
+      const startupScript = plan ? plan.code : ''
+      const startupKey = plan ? plan.key : documentStartFingerprint(engine.getSnapshot())
+      const response = await hostRequest('/native', { action: 'open', roomId, url, titleId, startupScript })
       if (guest.disposed) return
       if (!response || response.ok !== true) {
         guest.restoreTitle()
@@ -1729,10 +1826,12 @@ function setupRuntime(ctx) {
       }
       guest.opened = true
       guest.remoteState = response.state || 'starting'
+      startupAppliedKey = startupKey
       if (guest.remoteState !== 'starting') guest.restoreTitle()
       pollTimer = setInterval(() => { void guest.poll() }, 220)
       void guest.poll()
-    })
+      void guest.syncStartup()
+    })()
     return guest
   }
 
@@ -2424,6 +2523,9 @@ function setupRuntime(ctx) {
     if (!ownRule) return
     const normalized = updateCachedGm(payload)
     if (!normalized) return
+    try {
+      if (host && host.webview && typeof host.webview.syncStartup === 'function') host.webview.syncStartup()
+    } catch (error) {}
     Promise.resolve(hostRequest('/gm/write', normalized)).then((response) => {
       if (!response || response.ok !== true) { try { console.warn('[dsh-coffice] GM 存储写入失败：' + String(response && response.error || 'Host 不可用')) } catch (error) {} }
     }).catch(() => {})
@@ -2452,17 +2554,11 @@ function setupRuntime(ctx) {
     return out
   }
 
-  async function runRuleScript(rule, snapshot, group) {
-    const thisHost = host
-    if (!supported || !thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
+  async function compileRuleScript(rule, snapshot, group, options) {
     const roomId = snapshot.prefs.source
     const room = (snapshot.prefs.userRooms || []).find((item) => item.id === roomId)
-    let pageUrl = ''
-    try { pageUrl = String(thisHost.webview.getURL() || '') } catch (error) {}
-    if (!/^https?:/i.test(pageUrl)) pageUrl = String(snapshot.url || '')
     const parsedScript = parseUserscript(rule.source)
     const tmMeta = parsedScript.hasHeader ? parsedScript.meta : null
-    if (tmMeta && (tmMeta.matches.length > 0 || tmMeta.includes.length > 0) && !matchesUserscript(tmMeta, pageUrl)) return
     // Remote @require URLs are downloaded by the Host (not the sandboxed guest), cached under
     // the profile and then inlined exactly like local resources. The guest needs no CORS access.
     const remoteResources = {}
@@ -2481,18 +2577,67 @@ function setupRuntime(ctx) {
         try { console.warn('[dsh-coffice] 规则「' + rule.name + '」的远程资源无法加载：' + url + (response && response.error ? ' — ' + response.error : '')) } catch (error) {}
       }
     }
-    if (disposed || host !== thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
-    if (engine.getSnapshot().prefs !== snapshot.prefs || !snapshot.prefs.enabled) return
+    const isStale = options && typeof options.isStale === 'function' ? options.isStale : null
+    if (isStale && isStale()) return null
     const resolved = resolveRuleResources(rule.source, room ? room.resources || {} : {}, remoteResources)
     if (!resolved.ok) {
       try { console.warn('[dsh-coffice] 规则「' + rule.name + '」的资源无法解析：' + resolved.error) } catch (error) {}
-      return
+      return null
     }
     const gmValues = await loadGmValues(roomId, rule.id)
-    if (disposed || host !== thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
-    if (engine.getSnapshot().prefs !== snapshot.prefs || !snapshot.prefs.enabled) return
+    if (isStale && isStale()) return null
     const context = { room: room ? { id: room.id, label: room.label, url: room.url } : { id: roomId }, group, phase: snapshot.phase, position: snapshot.position, url: snapshot.url || '', title: room ? room.label : '' }
     const code = buildRuleScript(resolved.code, context, { roomId, ruleId: rule.id, meta: tmMeta, gmValues, gmResources: buildGmResources(rule, room, remoteResources) })
+    return { code, meta: tmMeta }
+  }
+
+  async function compileDocumentStartScript(snapshot) {
+    if (!snapshot || !snapshot.enabled || !ruleGroupEnabled(snapshot.prefs, 'basic')) return ''
+    const roomId = snapshot.prefs.source
+    const entries = []
+    for (const rule of customGroupList(snapshot.prefs, roomId, 'basic')) {
+      if (rule.enabled === false || rule.type !== 'script' || scriptTiming(rule) !== 'document-start') continue
+      const built = await compileRuleScript(rule, snapshot, 'basic', {})
+      if (built) entries.push({ code: built.code, meta: built.meta })
+    }
+    return buildDocumentStartScript(entries)
+  }
+
+  function documentStartFingerprint(snapshot) {
+    const prefs = snapshot.prefs || {}
+    const roomId = String(prefs.source || '')
+    const rules = snapshot.enabled && ruleGroupEnabled(prefs, 'basic')
+      ? customGroupList(prefs, roomId, 'basic').filter((rule) => rule.enabled !== false && rule.type === 'script' && scriptTiming(rule) === 'document-start')
+      : []
+    if (rules.length === 0) return JSON.stringify({ enabled: Boolean(snapshot.enabled), roomId, rules: [] })
+    const room = (prefs.userRooms || []).find((item) => item.id === roomId) || null
+    const gmValues = {}
+    for (const rule of rules) gmValues[rule.id] = gmValuesByKey.get(gmStorageKey(roomId, rule.id)) || {}
+    return JSON.stringify({
+      enabled: Boolean(snapshot.enabled),
+      roomId,
+      rules: rules.map((rule) => ({ id: rule.id, name: rule.name, source: rule.source })),
+      room: room ? { label: room.label, url: room.url, resources: room.resources || {} } : null,
+      gmValues,
+      context: { url: snapshot.url || '', phase: snapshot.phase, position: snapshot.position },
+    })
+  }
+
+  async function runRuleScript(rule, snapshot, group) {
+    const thisHost = host
+    if (!supported || !thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed) return
+    let pageUrl = ''
+    try { pageUrl = String(thisHost.webview.getURL() || '') } catch (error) {}
+    if (!/^https?:/i.test(pageUrl)) pageUrl = String(snapshot.url || '')
+    const parsedScript = parseUserscript(rule.source)
+    const tmMeta = parsedScript.hasHeader ? parsedScript.meta : null
+    if (tmMeta && (tmMeta.matches.length > 0 || tmMeta.includes.length > 0) && !matchesUserscript(tmMeta, pageUrl)) return
+    const built = await compileRuleScript(rule, snapshot, group, {
+      isStale: () => disposed || host !== thisHost || !thisHost.ready || !thisHost.webview || thisHost.disposed
+        || engine.getSnapshot().prefs !== snapshot.prefs || !snapshot.prefs.enabled,
+    })
+    if (!built) return
+    const code = built.code
     try {
       const pending = thisHost.webview.executeJavaScript(code, true)
       Promise.resolve(pending).then((raw) => {
@@ -2531,17 +2676,22 @@ function setupRuntime(ctx) {
     }
   }
 
-  function scriptTiming(rule) {
-    const info = inspectRuleScript(rule.source)
-    return info.tampermonkey && info.runAt !== 'document-idle' ? 'early' : 'idle'
-  }
-
   function runScriptRules(snapshot, group, timing) {
     if (!snapshot.enabled || !ruleGroupEnabled(snapshot.prefs, group)) return
     const roomId = snapshot.prefs.source
     for (const rule of customGroupList(snapshot.prefs, roomId, group)) {
       if (rule.enabled === false || rule.type !== 'script') continue
-      if (timing && scriptTiming(rule) !== timing) continue
+      if (timing) {
+        const ruleTiming = scriptTiming(rule)
+        if (nativeMode) {
+          // Native document-start scripts are registered with WebView2 and must not also run at
+          // dom-ready/did-finish-load. The Electron webview path keeps its early fallback below.
+          if (ruleTiming === 'document-start' || ruleTiming !== timing) continue
+        } else {
+          const fallbackTiming = ruleTiming === 'document-start' ? 'early' : ruleTiming
+          if (fallbackTiming !== timing) continue
+        }
+      }
       runRuleScript(rule, snapshot, group)
     }
   }
@@ -2611,6 +2761,9 @@ function setupRuntime(ctx) {
       }
       if (host && host.ready) applyRoomAudioMute(host, false)
       syncPlayback(false)
+      if (host && host.webview && typeof host.webview.syncStartup === 'function') {
+        try { host.webview.syncStartup() } catch (error) {}
+      }
     }
 
     if (supported && snapshot.enabled) {

@@ -17,7 +17,7 @@ Coffice 是 DeepSeek Harness Desktop 的陪伴工作区插件。当你在当前�
 - **自动进退**：发送消息后显示伴工室，结束后暂停并回到会话；手动点开一个正在干活的对话不会自动进入。其他对话需要你审批、回答或查看结果时，自动退出伴工室并切到那段对话。随时可以按 `Ctrl+Alt+D` 手动切换。
 - **五种触发时机**：开始干活、结束工作、回到会话、页面加载、启用插件，各有独立的规则组。
 - **两种规则**：在网页里运行的 JavaScript（含 Tampermonkey 用户脚本）和在本机执行的命令。
-- **可编辑、可分享**：规则、脚本资源随伴工室一起导入、导出，不需要改插件代码。
+- **高度可定制**：每个伴工室的五组触发规则、页面脚本、用户脚本资源、本机命令和服务都可以编辑；导入 `.zip`、`room.json` 或粘贴 JSON 就能换一套玩法，不需要改插件代码。字段见[编写指南](docs/coffice-authoring.md)和[带注释示例](docs/examples/douyin-room.annotated.jsonc)。
 - **本地保存**：设置、规则、脚本存储都留在当前 DSH 配置档案里。
 - **跟随界面语言**：设置面板和文档提供简体中文与 English。
 
@@ -87,7 +87,7 @@ coffice.context; // { room, group, phase, position, url, title }
 - 支持 `@match`、`@include`、`@exclude` 限定生效页面，`@require`、`@resource` 引入依赖，以及常用的 `GM_*` 存储和请求接口。
 - `@require` 可以引用伴工室里的 `./resources/...`，也可以引用公网 HTTP(S) 地址；规则编辑器里也可以直接粘贴 `.user.js` 或 GreasyFork 一类的用户脚本链接。远程脚本由 DSH 获取并缓存，不需要关闭沙箱。导入链接时会自动使用 `HTTPS_PROXY` / `HTTP_PROXY` 或 Windows 系统代理，下载上限 512 KB。
 - 只需要屏蔽广告或直播的抖音规则随插件附带两个独立精简用户脚本：`examples/douyin-skip-ad.user.js` 和 `examples/douyin-skip-live.user.js`（无第三方依赖，也不需要 `GM_*`；内置抖音示例里对应「基本规则 → 跳过广告」和「基本规则 → 跳过直播」，可分别开关）。`examples/douyin-skip-ad-live.user.js` 是二者合一的旧示例，不随内置规则启用。需要脚本管理器配置菜单的原版脚本仍无法直接兼容。
-- `@run-at document-idle`（默认）在网页加载完成后执行；更早的时机在 `dom-ready` 阶段近似执行。
+- 在 Windows 原生视图中，「基本规则」里带 `@run-at document-start` 的用户脚本会在 WebView2 创建页面文档时执行；修改或停用规则后会更新注册，只影响之后加载的页面。非原生环境（例如浏览器预览）仍把 `document-start` 放在 `dom-ready` 阶段近似执行。`@run-at document-idle`（默认）仍在网页加载完成后执行，其它较早时机仍在 `dom-ready` 阶段近似执行。
 - 用户脚本也有对应的 `GM_*` 异步接口。`GM_setValue` 等数据按“伴工室 + 规则”隔离保存。
 
 ### 本机命令
@@ -101,6 +101,16 @@ coffice.context; // { room, group, phase, position, url, title }
 ## 伴工室包
 
 一个伴工室由网页地址、规则组开关、规则和资源组成。设置中的“导入”支持 `.zip`、包含 `room.json` 的文件夹，或直接粘贴 JSON；遇到相同 `id` 时会先确认再覆盖。导入本身不会立即运行规则。导入后会把该伴工室设为当前；如果总开关已经打开，其中的脚本会按所属规则组在相应时机触发，本机命令仍需逐次确认。
+
+### 自己写一个伴工室
+
+1. 选中一个伴工室点 **导出 .zip**，解压后改 `room.json`；或者复制[内置抖音示例](seed/rooms/douyin/room.json)作为起点。至少改成一个新的 `id`，并填入可访问的 HTTP(S) 网页地址。
+2. 规则写在 `rules` 里；页面脚本用 `source`，本机命令用 `type: "command"` 和 `command`。脚本片段放在旁边的 `resources/` 中，通过 `@require ./resources/...` 引用。
+3. 把 `room.json` 和可选的 `resources/` 一起压缩（或选包含 `room.json` 的文件夹），再点 **导入**。相同 `id` 会先确认覆盖，导入后记得检查规则是否启用。
+
+`room.json` 的每个顶层字段、`ruleGroups` 的五个键、脚本/命令两类规则、`resources` 目录、大小上限和 `login` 这个保留字段，都在[伴工室编写指南](docs/coffice-authoring.md)中有说明；[带注释示例](docs/examples/douyin-room.annotated.jsonc)可直接对照着改（JSONC 的注释在导入前要删掉，原[抖音示例](seed/rooms/douyin/room.json)是可直接导入的合法 JSON）。
+
+除了手写伴工室，其他插件也可以在启用后自动提供伴工室，例如安装并启用 [dsh-coffice-hongguo](dsh-coffice-hongguo/README.md) 后会自动出现“红果短剧”。这种房间的地址和令牌由插件在运行时提供，不会写进你的 `room.json`，也不会随导出的包带走。
 
 导出的 zip 根目录直接包含一个 `room.json` 和可选的 `resources/`；导入时也接受把它们放进一个上层文件夹。目录结构大致如下：
 
@@ -139,7 +149,7 @@ resources/
 }
 ```
 
-- `id` 只能使用小写字母、数字和连字符，必须以小写字母或数字开头，最长 32 个字符。
+- `id` 只能使用小写字母、数字和连字符，必须以小写字母或数字开头，最长 32 个字符；`label`、`desc` 和规则字段的可选/必填规则见编写指南。
 - 脚本写在 `source` 中；本机命令使用 `type: "command"` 和 `command` 字段，服务型命令再加 `service: true`。
 - 页面地址仅接受 HTTP(S)，本机地址和局域网地址会被拒绝。
 - 脚本规则最多 512,000 字符，命令最多 2,000 字符，每组最多 24 条规则；资源最多 32 个文件、每个 64 KB、合计 256 KB，单条规则通过 `@require` 获取的远程脚本最大 512 KB。

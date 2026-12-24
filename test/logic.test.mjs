@@ -2,8 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 import {
-  DEFAULT_PREFS, DEBOUNCE_MS, DOUYIN_URL, normalizePrefs, validateCustomUrl, normalizeRuleImportUrl, resolveUrl,
+  DEFAULT_PREFS, DEBOUNCE_MS, DOUYIN_URL, normalizePrefs, validateCustomUrl, validateProviderLocalUrl, normalizeRuleImportUrl, resolveUrl,
   phaseOfStatus, decide, createEngine, workspaceKeyFor, isToggleShortcut,
   sessionIdFromRowKey, pickAttention, refreshGuestAction, unseenSubmissionIds,
   normalizeCustomRules, normalizeUserRooms, normalizeResources, parseRuleRequires,
@@ -11,7 +12,7 @@ import {
   RULE_GROUPS, DEFAULT_RULE_GROUPS, ruleGroupEnabled,
 } from '../src/logic.js'
 import { buildRuleScript, buildShortcutScript, SHORTCUT_TOKEN, GM_MESSAGE_TOKEN } from '../src/scripts.js'
-import { parseUserscript, inspectRuleScript, ruleScriptApplies } from '../src/userscripts.js'
+import { parseUserscript, inspectRuleScript, ruleScriptApplies, scriptTiming, buildDocumentStartScript } from '../src/userscripts.js'
 import { createRoomRegistry } from '../src/rooms.js'
 
 function makeScheduler() {
@@ -58,6 +59,42 @@ test('URL validation and resolution only use user room files', () => {
   const p = normalizePrefs({ source: 'demo', userRooms: [{ id: 'demo', label: 'Demo', url: 'https://example.com/v' }] })
   assert.equal(resolveUrl(p), 'https://example.com/v')
   assert.equal(resolveUrl(normalizePrefs({ source: 'custom', customUrl: 'https://example.com/v' })), null)
+})
+
+test('provider rooms accept only host-supplied loopback navigation metadata', () => {
+  const virtual = 'http://hongguo.dsh-coffice.invalid/'
+  const live = 'http://127.0.0.1:43117/s/token/'
+  assert.equal(validateProviderLocalUrl(live).ok, true)
+  assert.equal(validateProviderLocalUrl('http://127.0.0.1.evil.example/').ok, false)
+  assert.equal(validateProviderLocalUrl('https://example.com/').ok, false)
+  assert.equal(validateProviderLocalUrl('http://user:pass@127.0.0.1/').ok, false)
+  const untrusted = normalizeUserRooms([{ id: 'fake', url: 'https://example.com/', localUrl: live }])[0]
+  assert.equal(untrusted.localUrl, undefined, 'localUrl without the trusted marker is ignored')
+  assert.equal(untrusted.provider, undefined)
+  assert.equal(normalizeUserRooms([{ id: 'fake', url: virtual, provider: true, localUrl: 'https://example.com/' }]).length, 0,
+    'provider marker cannot smuggle a remote URL')
+  const prefs = normalizePrefs({
+    enabled: true,
+    source: 'hongguo',
+    userRooms: [
+      { id: 'douyin', label: '抖音', url: 'https://www.douyin.com/' },
+      { id: 'hongguo', label: '红果短剧', url: virtual, provider: true, localUrl: live },
+    ],
+  })
+  assert.equal(resolveUrl(prefs), live, 'the guest navigates to the provider live URL')
+  const stored = workspaceToStored(prefs)
+  assert.deepEqual(stored.rooms.map((room) => room.id), ['douyin'], 'provider rooms are never written as user rooms')
+  assert.equal(stored.settings.source, 'hongguo', 'an active provider remains the selected source')
+  const restored = workspaceFromStored({
+    settings: stored.settings,
+    rooms: [...stored.rooms, { ...prefs.userRooms[1], provider: true, localUrl: live }],
+  })
+  assert.equal(restored.userRooms.find((room) => room.id === 'hongguo').localUrl, live)
+  assert.equal(resolveUrl(restored), live)
+  assert.equal(workspaceFromStored({
+    settings: { ...stored.settings, source: 'hongguo' },
+    rooms: stored.rooms,
+  }).source, 'douyin', 'an uninstalled provider leaves no dangling active room')
 })
 
 test('rule script import links normalize GitHub blob pages and reject non-http schemes', () => {
@@ -465,6 +502,60 @@ test('Tampermonkey metadata is parsed, inspected and matched against the current
   assert.equal(parseUserscript('// ==UserScript==\n// @name X\n// @require https://x.test/a.js\n// ==/UserScript==\n').meta.runAt, 'document-idle')
 })
 
+test('scriptTiming separates true document-start from early fallback and idle rules', () => {
+  const header = (runAt) => [
+    '// ==UserScript==',
+    '// @name Timing',
+    '// @match https://www.yuque.com/*',
+    `// @run-at ${runAt}`,
+    '// ==/UserScript==',
+    'globalThis.__timing = true',
+  ].join('\n')
+  assert.equal(scriptTiming({ source: header('document-start') }), 'document-start')
+  assert.equal(scriptTiming({ source: header('document-body') }), 'early')
+  assert.equal(scriptTiming({ source: header('document-end') }), 'early')
+  assert.equal(scriptTiming({ source: header('document-idle') }), 'idle')
+  assert.equal(scriptTiming({ source: 'globalThis.__plain = true' }), 'idle')
+  assert.equal(scriptTiming({ source: '// ==UserScript==\n// @name No timing\n// ==/UserScript==\nglobalThis.__plain = true' }), 'idle')
+})
+
+test('document-start runtime wrapper gates URL and frame, runs synchronously, and isolates failures', async () => {
+  const source = (match, exclude) => [
+    '// ==UserScript==',
+    '// @name Runtime guard',
+    `// @match ${match}`,
+    ...(exclude ? [`// @exclude ${exclude}`] : []),
+    '// @run-at document-start',
+    '// ==/UserScript==',
+    'globalThis.__unused = true',
+  ].join('\n')
+  const meta = parseUserscript(source('https://www.yuque.com/*', 'https://www.yuque.com/private/*')).meta
+  const script = buildDocumentStartScript([
+    { code: "(globalThis.__runs.push('first'), (() => { throw new Error('first failed') })())", meta },
+    { code: "(globalThis.__runs.push('second'), undefined)", meta },
+    { code: 'Promise.reject(new Error("later failed"))', meta },
+    { code: "globalThis.__runs.push('plain')", meta: parseUserscript('// ==UserScript==\n// @name All pages\n// @run-at document-start\n// ==/UserScript==\nx').meta },
+  ])
+  assert.equal(typeof script, 'string')
+  assert.ok(script.length > 0)
+  const run = (href, frame = false) => {
+    const warnings = []
+    const sandbox = { URL, console: { warn: (...parts) => warnings.push(parts.join(' ')) }, location: { href }, __runs: [] }
+    sandbox.window = sandbox
+    sandbox.top = frame ? {} : sandbox
+    vm.runInNewContext(script, sandbox)
+    return { sandbox, warnings }
+  }
+  const matched = run('https://www.yuque.com/docs/abc')
+  assert.deepEqual([...matched.sandbox.__runs], ['first', 'second', 'plain'], 'runs synchronously and a failure does not stop later rules')
+  assert.ok(matched.warnings.some((line) => line.includes('first failed')))
+  assert.deepEqual([...run('https://example.com/docs').sandbox.__runs], ['plain'], 'only the unrestricted rule applies off-site')
+  assert.deepEqual([...run('https://www.yuque.com/private/abc').sandbox.__runs], ['plain'], '@exclude wins for the restricted rule')
+  assert.deepEqual([...run('https://www.yuque.com/docs/abc', true).sandbox.__runs], [], 'iframes do not run')
+  assert.equal(buildDocumentStartScript([]), '')
+  await new Promise((resolve) => setImmediate(resolve))
+})
+
 test('GM_* shims read initial values, persist mutations as console payloads and expose resources', async () => {
   const source = [
     '// ==UserScript==',
@@ -524,6 +615,16 @@ test('GM_* shims read initial values, persist mutations as console payloads and 
 test('login slot still produces a separate workspace key', () => {
   assert.equal(workspaceKeyFor(''), 'dsh-coffice')
   assert.notEqual(workspaceKeyFor('a'), workspaceKeyFor('b'))
+})
+
+test('bundled Hongguo preset is a valid Coffice room pack', () => {
+  const preset = readFileSync(new URL('../../dsh-coffice-hongguo/presets/hongguo.room.json', import.meta.url), 'utf8')
+  const parsed = parseRoomPack(preset)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.pack.room.id, 'hongguo')
+  assert.equal(parsed.pack.room.label, '红果短剧')
+  assert.equal(parsed.pack.room.provider, undefined, 'the import preset must not claim a trusted provider marker')
+  assert.equal(parsed.pack.room.localUrl, undefined, 'the import preset must not carry a loopback URL')
 })
 
 test('sessionIdFromRowKey reads only session rows', () => {

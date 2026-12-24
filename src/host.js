@@ -17,6 +17,7 @@ import { localizeHostPayload } from './host-i18n.js'
 const PREFIX = '/dsh-coffice'
 const ID_RE = /^[a-zA-Z0-9_.:-]{1,160}$/
 const ROOM_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
+const ROOM_PROVIDER_KEY = Symbol.for('dsh-coffice.room-providers.v1')
 const RESOURCE_MAX_FILES = 32
 const RESOURCE_MAX_FILE = 65536
 const RESOURCE_MAX_TOTAL = 262144
@@ -351,6 +352,80 @@ function validRoomUrl(raw) {
   return local ? '' : u.href
 }
 
+// Provider rooms are live contributions from another DSH host plugin. They are the only
+// rooms whose actual page may be on loopback, and that actual URL is never read from disk.
+function validProviderLocalUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return ''
+  let u
+  try { u = new URL(raw.trim()) } catch (error) { return '' }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+  if (u.username || u.password) return ''
+  const host = u.hostname.toLowerCase()
+  if (!['127.0.0.1', 'localhost', '[::1]', '::1'].includes(host)) return ''
+  return u.href
+}
+
+function readRoomProviders() {
+  let entries
+  try { entries = globalThis[ROOM_PROVIDER_KEY] } catch (error) { return [] }
+  return Array.isArray(entries) ? entries : []
+}
+
+let providerActivityQueue = Promise.resolve()
+
+/**
+ * Notify live providers about the global Coffice switch. Providers may ignore this optional
+ * hook; serializing the calls prevents an earlier stop() from winning a race with a later start().
+ */
+function setRoomProvidersActive(active) {
+  const run = async () => {
+    await Promise.all(readRoomProviders().map(async (entry) => {
+      if (!entry || typeof entry.setActive !== 'function') return
+      try { await entry.setActive(Boolean(active)) } catch (error) {
+        console.warn('[dsh-coffice] room provider activity failed:', error && (error.stack || error.message))
+      }
+    }))
+  }
+  providerActivityQueue = providerActivityQueue.then(run, run)
+  return providerActivityQueue
+}
+
+/** Build a live-only provider room. Nothing from room.json can set `provider` or `localUrl`. */
+function cleanProviderRoom(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const id = entry.id
+  if (typeof id !== 'string' || !ROOM_ID_RE.test(id)) return null
+  const virtualUrl = validRoomUrl(entry.url)
+  if (!virtualUrl) return null
+  let liveUrl
+  try {
+    liveUrl = typeof entry.getLiveUrl === 'function' ? entry.getLiveUrl() : ''
+  } catch (error) { return null }
+  const localUrl = validProviderLocalUrl(liveUrl)
+  if (!localUrl) return null
+  return {
+    format: 'dsh-coffice.room.v2', id,
+    label: cleanText(entry.label, 40) || id,
+    desc: cleanText(entry.desc, 200),
+    url: virtualUrl,
+    login: false,
+    ruleGroups: normalizeRuleGroups(undefined),
+    rules: cleanRules({}),
+    resources: {},
+    provider: true,
+    localUrl,
+  }
+}
+
+function providerMap() {
+  const out = new Map()
+  for (const entry of readRoomProviders()) {
+    const room = cleanProviderRoom(entry)
+    if (room) out.set(room.id, room)
+  }
+  return out
+}
+
 function normalizeStoredSettings(raw) {
   const r = raw && typeof raw === 'object' ? raw : {}
   const opacity = typeof r.sessionOpacity === 'number' && Number.isFinite(r.sessionOpacity) ? Math.min(1, Math.max(0.3, r.sessionOpacity)) : 0.85
@@ -490,6 +565,13 @@ function readStoredState() {
       } catch (error) { warnings.push(entry.name + ': ' + String(error && error.message || error)) }
     }
   }
+  // A provider id owns its room entry while that plugin is active. A user room with the
+  // same id is left untouched on disk, but hidden until the provider is uninstalled.
+  for (const [id, room] of providerMap()) {
+    const index = rooms.findIndex((item) => item.id === id)
+    if (index >= 0) rooms.splice(index, 1, room)
+    else rooms.push(room)
+  }
   if (rooms.length === 0) { settings.enabled = false; settings.source = '' }
   else if (!rooms.some((room) => room.id === settings.source)) settings.source = rooms[0].id
   const result = { ok: true, root: stateRoot, seeded: first, settings, rooms, warnings }
@@ -503,18 +585,20 @@ function writeStoredState(body) {
   if (!stateRoot) throw new Error('state root is not initialized')
   const rawSettings = body && body.settings && typeof body.settings === 'object' ? body.settings : {}
   const rawRooms = Array.isArray(body && body.rooms) ? body.rooms : []
+  const providers = providerMap()
   const rooms = []
   const seen = new Set()
   for (const item of rawRooms) {
+    if (!item || item.provider === true || providers.has(item.id)) continue
     const room = cleanStoredRoom(item)
     if (!room || seen.has(room.id)) continue
     seen.add(room.id)
     rooms.push(room)
   }
   const settings = normalizeStoredSettings(rawSettings)
-  settings.enabled = rooms.length > 0 && rawSettings.enabled === true
-  if (!seen.has(settings.source)) settings.source = rooms[0] ? rooms[0].id : ''
-  if (rooms.length === 0) settings.enabled = false
+  settings.enabled = (rooms.length > 0 || providers.size > 0) && rawSettings.enabled === true
+  if (!seen.has(settings.source) && !providers.has(settings.source)) settings.source = rooms[0] ? rooms[0].id : ''
+  if (rooms.length === 0 && providers.size === 0) settings.enabled = false
   fs.mkdirSync(path.join(stateRoot, 'rooms'), { recursive: true })
   writeAtomic(path.join(stateRoot, 'settings.json'), JSON.stringify(settings, null, 2) + '\n')
   for (const room of rooms) {
@@ -536,13 +620,13 @@ function writeStoredState(body) {
     }
   }
   for (const entry of fs.readdirSync(path.join(stateRoot, 'rooms'), { withFileTypes: true })) {
-    if (!entry.isDirectory() || seen.has(entry.name)) continue
+    if (!entry.isDirectory() || seen.has(entry.name) || providers.has(entry.name)) continue
     if (ROOM_ID_RE.test(entry.name)) fs.rmSync(path.join(stateRoot, 'rooms', entry.name), { recursive: true, force: true })
   }
   const gmRoot = path.join(stateRoot, 'gm')
   if (fs.existsSync(gmRoot)) {
     for (const entry of fs.readdirSync(gmRoot, { withFileTypes: true })) {
-      if (entry.isDirectory() && ROOM_ID_RE.test(entry.name) && !seen.has(entry.name)) {
+      if (entry.isDirectory() && ROOM_ID_RE.test(entry.name) && !seen.has(entry.name) && !providers.has(entry.name)) {
         fs.rmSync(path.join(gmRoot, entry.name), { recursive: true, force: true })
       }
     }
@@ -560,6 +644,8 @@ const NATIVE_STAGE_FILES = ['CofficeView.exe', 'Microsoft.Web.WebView2.Core.dll'
 const NATIVE_GUID_RE = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i
 export const NATIVE_EVAL_PREFIX = '__coffice_eval__:'
 export const NATIVE_EVAL_DEFERRED = '__coffice_eval_deferred__'
+export const NATIVE_STARTUP_MAX_CHARS = 4 * 1024 * 1024
+const NATIVE_STARTUP_FILE = 'coffice-startup.js'
 
 function b64(text) { return Buffer.from(String(text ?? ''), 'utf8').toString('base64') }
 function unb64(text) { return Buffer.from(String(text ?? ''), 'base64').toString('utf8') }
@@ -645,9 +731,9 @@ function closeNative() {
 }
 
 function nativeStatus(host, drain) {
-  if (!host) return { ok: false, state: 'closed', visible: false, error: '', messages: [] }
+  if (!host) return { ok: false, state: 'closed', visible: false, error: '', startupError: '', messages: [] }
   const messages = drain ? host.messages.splice(0) : []
-  return { ok: host.state !== 'failed', state: host.state, visible: host.visible === true, error: host.error || '', url: host.url || '', messages }
+  return { ok: host.state !== 'failed', state: host.state, visible: host.visible === true, error: host.error || '', startupError: host.startupError || '', url: host.url || '', messages }
 }
 
 export function nativeLine(host, rawLine) {
@@ -660,6 +746,7 @@ export function nativeLine(host, rawLine) {
   if (kind === 'navigating') { host.state = 'loading'; host.url = unb64(payload); return }
   if (kind === 'ready') { host.state = 'ready'; host.url = unb64(payload); return }
   if (kind === 'visibility') { host.visible = payload.trim() === 'shown'; return }
+  if (kind === 'startup-error') { host.startupError = unb64(payload); return }
   if (kind === 'message') {
     const message = unb64(payload)
     if (handleNativeEvalReply(host, message)) return
@@ -695,6 +782,13 @@ export function nativeLine(host, rawLine) {
   }
 }
 
+function setNativeStartup(host, script) {
+  fs.writeFileSync(host.startupPath, script, 'utf8')
+  host.child.stdin.write('startup ' + b64(script) + '\n')
+  host.startupScript = script
+  host.startupError = ''
+}
+
 function openNative(body) {
   if (process.platform !== 'win32') return { status: 501, body: { ok: false, code: 'unsupported', error: 'native WebView2 requires Windows' } }
   const roomId = cleanText(body && body.roomId, 32)
@@ -704,19 +798,30 @@ function openNative(body) {
   try { parsed = new URL(url) } catch (error) { parsed = null }
   if (!ROOM_ID_RE.test(roomId) || !parsed || !/^https?:$/.test(parsed.protocol) || url.length > 2048) return { status: 400, body: { ok: false, code: 'input', error: 'invalid native room request' } }
   if (!NATIVE_GUID_RE.test(titleId)) return { status: 400, body: { ok: false, code: 'input', error: 'invalid native title id' } }
+  const startupScript = body && body.startupScript !== undefined ? body.startupScript : ''
+  if (typeof startupScript !== 'string' || startupScript.length > NATIVE_STARTUP_MAX_CHARS) return { status: 400, body: { ok: false, code: 'startup', error: 'invalid native startup script' } }
   if (nativeHost) {
-    if (nativeHost.roomId === roomId && nativeHost.url === url && nativeHost.state !== 'failed' && nativeHost.child.exitCode === null) return { status: 200, body: { ok: true, ...nativeStatus(nativeHost, false) } }
+    if (nativeHost.roomId === roomId && nativeHost.url === url && nativeHost.state !== 'failed' && nativeHost.child.exitCode === null) {
+      if (startupScript !== nativeHost.startupScript) {
+        try { setNativeStartup(nativeHost, startupScript) } catch (error) { return { status: 500, body: { ok: false, code: 'startup', error: String(error && error.message || error) } } }
+      }
+      return { status: 200, body: { ok: true, ...nativeStatus(nativeHost, false) } }
+    }
     closeNative()
   }
   let exe
   try { exe = ensureNativeStage() } catch (error) { return { status: 500, body: { ok: false, code: 'stage', error: String(error && error.message || error) } } }
   const profileDir = path.join(stateRoot, 'webview2', roomId)
-  fs.mkdirSync(profileDir, { recursive: true })
+  const startupPath = path.join(profileDir, NATIVE_STARTUP_FILE)
+  try {
+    fs.mkdirSync(profileDir, { recursive: true })
+    fs.writeFileSync(startupPath, startupScript, 'utf8')
+  } catch (error) { return { status: 500, body: { ok: false, code: 'startup', error: String(error && error.message || error) } } }
   let child
   try {
-    child = spawn(exe, [titleId, b64(url), b64(profileDir)], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: process.env })
+    child = spawn(exe, [titleId, b64(url), b64(profileDir), b64(startupPath)], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: process.env })
   } catch (error) { return { status: 500, body: { ok: false, code: 'spawn', error: String(error && error.message || error) } } }
-  const host = { child, roomId, url, state: 'starting', visible: false, error: '', messages: [], pending: new Map(), buffer: '' }
+  const host = { child, roomId, url, state: 'starting', visible: false, error: '', startupScript, startupPath, startupError: '', messages: [], pending: new Map(), buffer: '' }
   nativeHost = host
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', (chunk) => {
@@ -768,6 +873,13 @@ async function handleNative(body) {
     return { status: 200, body: { ok: true } }
   }
   if (action === 'reload') { try { host.child.stdin.write('reload\n') } catch (error) {} return { status: 200, body: { ok: true } } }
+  if (action === 'startup') {
+    const script = body && body.script
+    if (typeof script !== 'string' || script.length > NATIVE_STARTUP_MAX_CHARS) return { status: 400, body: { ok: false, code: 'startup', error: 'invalid native startup script' } }
+    if (host.state === 'failed' || host.child.exitCode !== null) return { status: 200, body: { ok: false, code: 'startup', error: 'native helper is not running' } }
+    try { setNativeStartup(host, script) } catch (error) { return { status: 500, body: { ok: false, code: 'startup', error: String(error && error.message || error) } } }
+    return { status: 200, body: { ok: true } }
+  }
   if (action === 'navigate') {
     const url = String(body && body.url || '')
     let parsed
@@ -1010,14 +1122,20 @@ async function handle(req, res) {
     return
   }
   if (pathname === PREFIX + '/state' && req.method === 'GET') {
-    try { sendJson(res, 200, readStoredState()) } catch (error) { sendJson(res, 500, { ok: false, error: String(error && error.message || error) }) }
+    try {
+      const before = readStoredState()
+      await setRoomProvidersActive(before.settings.enabled)
+      // Read again after the optional provider lifecycle hook: a resumed provider may have
+      // changed port, while a stopped provider keeps its last loopback URL for the room list.
+      sendJson(res, 200, readStoredState())
+    } catch (error) { sendJson(res, 500, { ok: false, error: String(error && error.message || error) }) }
     return
   }
   if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return }
   if (!sameOrigin(req)) { sendJson(res, 403, { ok: false, code: 'origin', error: '请求格式不受支持' }); return }
   if (pathname === PREFIX + '/native') {
     let payload
-    try { payload = await readBody(req, 2 * 1024 * 1024) } catch (error) { sendJson(res, 400, { ok: false, code: 'body', error: 'invalid request body' }); return }
+    try { payload = await readBody(req, 8 * 1024 * 1024) } catch (error) { sendJson(res, 400, { ok: false, code: 'body', error: 'invalid request body' }); return }
     const result = await handleNative(payload)
     sendJson(res, result.status, result.body)
     return
@@ -1025,7 +1143,13 @@ async function handle(req, res) {
   let body
   try { body = await readBody(req, pathname === PREFIX + '/state' || pathname === PREFIX + '/room/import' ? 4 * 1024 * 1024 : pathname === PREFIX + '/gm/write' ? 350 * 1024 : 16 * 1024) } catch (error) { sendJson(res, 400, { ok: false, code: 'body', error: '请求体无效' }); return }
   if (pathname === PREFIX + '/state') {
-    try { sendJson(res, 200, { ok: true, ...writeStoredState(body) }) } catch (error) { sendJson(res, 400, { ok: false, code: 'state', error: String(error && error.message || error) }) }
+    try {
+      // Providers that own a loopback service start it when the global switch is turned on,
+      // and stop it before the off response is sent. This is an optional provider hook so
+      // existing providers that only implement getLiveUrl keep working unchanged.
+      await setRoomProvidersActive(Boolean(body && body.settings && body.settings.enabled === true))
+      sendJson(res, 200, { ok: true, ...writeStoredState(body) })
+    } catch (error) { sendJson(res, 400, { ok: false, code: 'state', error: String(error && error.message || error) }) }
     return
   }
   if (pathname === PREFIX + '/room/import') {

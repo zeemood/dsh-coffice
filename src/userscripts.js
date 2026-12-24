@@ -74,6 +74,51 @@ export function ruleScriptApplies(source, url) {
   return matchesUserscript(parseUserscript(source).meta, url)
 }
 
+/** Where the page lifecycle should try to start a rule script. */
+export function scriptTiming(rule) {
+  const info = inspectRuleScript(rule && rule.source)
+  if (!info.tampermonkey) return 'idle'
+  if (info.runAt === 'document-start') return 'document-start'
+  return info.runAt !== 'document-idle' ? 'early' : 'idle'
+}
+
+/** One WebView2 document-start payload: top-frame only, URL-filtered, failure-isolated. */
+export function buildDocumentStartScript(entries) {
+  const prepared = (Array.isArray(entries) ? entries : [])
+    .filter((entry) => entry && typeof entry.code === 'string' && entry.code)
+  if (prepared.length === 0) return ''
+  const guard = (meta) => {
+    const hasPatterns = Boolean(meta && ((meta.matches || []).length > 0 || (meta.includes || []).length > 0))
+    if (!hasPatterns) return 'true'
+    const encoded = JSON.stringify(meta).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+    return 'matchesUserscript(' + encoded + ', __cofficeStartupUrl)'
+  }
+  const calls = prepared.map((entry) => [
+    '  (function () {',
+    '    if (!(' + guard(entry.meta) + ')) return;',
+    '    var name = ' + JSON.stringify(entry.meta && entry.meta.name || '') + ';',
+    '    try {',
+    '      var value = (',
+    entry.code,
+    '      );',
+    '      Promise.resolve(value).catch(function (error) { warn(name, error); });',
+    '    } catch (error) { warn(name, error); }',
+    '  })();',
+  ].join('\n')).join('\n')
+  return [
+    '(function () {',
+    '  if (window.top !== window) return;',
+    '  var __cofficeStartupUrl = String(window.location.href || "");',
+    '  function warn(name, error) { try { console.warn("[dsh-coffice] document-start script failed: " + name, error); } catch (ignored) {} }',
+    ...['globSource', 'onePattern', 'matchPattern', 'matchInclude', 'matchesUserscript'].map((name) => {
+      const fn = { globSource, onePattern, matchPattern, matchInclude, matchesUserscript }[name]
+      return '  ' + fn.toString()
+    }),
+    calls,
+    '})();',
+  ].join('\n')
+}
+
 /** Legacy-ish helper retained for callers that require an explicit @match/@include header. */
 export function parseExplicitUserscript(source) {
   const parsed = parseUserscript(source)

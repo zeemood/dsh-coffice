@@ -17,7 +17,7 @@ The plugin ships with an editable Douyin example you can try right away, and can
 - **Automatic switching**: Coffice appears after you send a message, then pauses and returns to the session when work ends. Manually opening a chat that is already working does not auto-enter. When another chat needs approval, an answer, or a look at its result, Coffice steps aside and opens that chat. You can also switch manually with `Ctrl+Alt+D`.
 - **Five trigger points**: While working, After work, Back in session, Basic rules, and On enable.
 - **Two kinds of rules**: JavaScript running in the webpage, including Tampermonkey userscripts, and commands running on your computer.
-- **Editable and shareable**: Rules and script resources travel with a Coffice as a package. You do not need to edit plugin code.
+- **Highly customizable**: Edit each Coffice's five rule groups, page scripts, userscript resources, local commands, and services independently. Import a `.zip`, a `room.json`, or pasted JSON to add a different setup without changing plugin code. See the [authoring guide](docs/coffice-authoring.en.md) and [annotated example](docs/examples/douyin-room.annotated.jsonc).
 - **Stored locally**: Settings, rules, and script storage stay in the current DSH profile.
 - **Localized UI and docs**: The settings panel and documentation are available in Simplified Chinese and English.
 
@@ -87,7 +87,7 @@ coffice.context; // { room, group, phase, position, url, title }
 
 - Supports `@match`, `@include`, and `@exclude` to choose pages, `@require` and `@resource` for dependencies, and common `GM_*` storage and request APIs.
 - `@require` accepts Coffice resources such as `./resources/...` as well as public HTTP(S) URLs. Remote scripts are fetched and cached by DSH; you do not need to disable the sandbox.
-- `@run-at document-idle` (the default) runs after the page has loaded. Earlier timings are approximated at the `dom-ready` stage.
+- In the Windows native view, userscripts in the Basic rules with `@run-at document-start` run when WebView2 creates the page document. Changing or disabling the rule updates the registration for subsequently loaded pages only. Non-native environments (such as browser preview) still approximate `document-start` at the `dom-ready` stage. `@run-at document-idle` (the default) still runs after the page has loaded; other earlier timings remain approximated at `dom-ready`.
 - Userscripts also get the matching async `GM_*` helpers. `GM_setValue` and related values are stored separately for each Coffice and rule.
 
 ### Local commands
@@ -101,6 +101,16 @@ Local commands run on your computer under your own account. Coffice asks for con
 ## Coffice packages
 
 A Coffice is made up of a webpage URL, group switches, rules, and resources. **Import** in the settings accepts a `.zip`, a folder containing `room.json`, or pasted JSON. When an `id` already exists, Coffice asks before replacing it. Importing does not run a rule immediately. After import, that Coffice becomes current; if the master switch is already on, its scripts can fire from the usual group triggers, while local commands still require confirmation each time.
+
+### Write your own Coffice
+
+1. Select a Coffice and choose **Export .zip**, or use the [bundled Douyin example](seed/rooms/douyin/room.json) as a starting point. Give it a fresh `id` and a reachable HTTP(S) page URL.
+2. Put rules under `rules`. Page scripts use `source`; local commands use `type: "command"` with `command`. Place reusable snippets under `resources/` and load them with `@require ./resources/...`.
+3. Zip `room.json` and the optional `resources/` folder together (or choose the folder containing `room.json`), then click **Import**. An existing `id` asks before replacement. Check the imported rules before enabling them.
+
+The [authoring guide](docs/coffice-authoring.en.md) documents every top-level field, the five `ruleGroups` keys, script and command rules, `resources`, size limits, and the reserved `login` field. The [annotated example](docs/examples/douyin-room.annotated.jsonc) is JSONC: remove its comments before importing, or start from the valid [Douyin example](seed/rooms/douyin/room.json).
+
+Other plugins can also provide a live Coffice when enabled. For example, installing and enabling [dsh-coffice-hongguo](dsh-coffice-hongguo/README.md) adds Red Fruit / 红果短剧 automatically. Its URL and token are supplied at runtime and are never written into your `room.json` or carried by an export.
 
 An exported zip contains `room.json` and an optional `resources/` folder at its root. Import also accepts both inside one top-level folder. The layout is roughly:
 
@@ -142,7 +152,7 @@ An example `room.json` (other rule groups omitted):
 - `id` may use lowercase letters, digits, and hyphens, must start with a lowercase letter or digit, and is at most 32 characters.
 - Scripts live in `source`. A local command uses `type: "command"` with a `command` field, and adds `service: true` to run as a service.
 - Page URLs must use HTTP(S). Local and LAN addresses are rejected.
-- Script rules are capped at 60,000 characters, commands at 2,000, and each group at 24 rules. A Coffice may hold up to 32 resource files, 64 KB each and 256 KB in total; remote scripts pulled in by one rule through `@require` are capped at 512 KB.
+- Script rules are capped at 512,000 characters, commands at 2,000, and each group at 24 rules. A Coffice may hold up to 32 resource files, 64 KB each and 256 KB in total; remote scripts pulled in by one rule through `@require` are capped at 512 KB. See the authoring guide for optional and required fields such as `label`, `desc`, and rule names.
 - Exports leave out your script storage, remote cache, settings, and sign-in state.
 
 The bundled Douyin example lives in `seed/rooms/douyin`. It is copied into the profile on the first run only. Deleting the example Coffice and upgrading the plugin will not bring it back.

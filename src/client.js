@@ -105,7 +105,7 @@ function Icon({ size }) {
   h('path', { d: 'M10.2 9.1l5 2.9-5 2.9z', fill: 'currentColor', stroke: 'none' }))
 }
 
-export const inject = ['slots', 'locale', 'uiSession', 'uiSession.sessionStatus', 'layout']
+export const inject = ['slots', 'locale', 'uiSession', 'uiSession.sessionStatus', 'layout', 'sessions', 'uiWorkspace']
 
 export function apply(ctx) {
   translate = ctx.locale.bind(NS)
@@ -1963,6 +1963,48 @@ function setupRuntime(ctx) {
     loadDesired(host)
   }
 
+  // The title-bar refresh button reloads whatever page the guest is showing (including a page
+  // reached by clicking links inside the guest). "Reload Coffice" in settings still loads the
+  // configured room URL again.
+  function refreshGuest() {
+    if (!supported) return
+    const snapshot = engine.getSnapshot()
+    if (!snapshot.enabled) return
+    const guest = host && host.webview
+    const action = refreshGuestAction({
+      hasHost: Boolean(host),
+      hostReady: Boolean(host && host.ready),
+      nativeMode,
+      nativeState: guest && guest.remoteState,
+      failed: Boolean(guest && (guest.failed || guest.remoteState === 'failed' || guest.remoteState === 'closed')),
+    })
+    if (action === 'start') { startHost(); return }
+    if (action === 'restart') {
+      if (nativeMode) { stopHost(); startHost() }
+      return
+    }
+    if (action !== 'reload') return
+    const thisHost = host
+    if (!thisHost || !thisHost.webview) return
+    clearLoadTimer(thisHost)
+    thisHost.opToken += 1
+    thisHost.playInFlight = false
+    thisHost.pauseInFlight = false
+    thisHost.workingTriggered = false
+    lastPlaySig = ''
+    lastPlayTry = 0
+    engine.setHealth({ loading: true, error: null, hint: null, playing: false, muted: null })
+    try { thisHost.webview.reload() } catch (error) {
+      engine.setHealth({ loading: false, error: 'load:-1', playing: false })
+      return
+    }
+    thisHost.loadTimer = setTimeout(() => {
+      thisHost.loadTimer = null
+      if (host !== thisHost || thisHost.disposed) return
+      engine.setHealth({ loading: false, error: 'timeout', playing: false })
+    }, LOAD_WATCHDOG_MS)
+  }
+
   function handleToggle() {
     const before = engine.getSnapshot()
     if (!before.enabled) return
@@ -1973,20 +2015,45 @@ function setupRuntime(ctx) {
   // Keep the DSH sidebar alive above the video. Clicking (or keyboard-activating) anything in it
   // immediately pins the session layer, then the original sidebar action runs normally: pick a
   // conversation / panel and its content is already uncovered.
+  function sidebarSessionRowId(target, sidebar) {
+    try {
+      const element = target && target.nodeType === 1 ? target : target && target.parentElement
+      if (!element || typeof element.closest !== 'function') return undefined
+      const row = element.closest('[data-row-key]')
+      if (!row || typeof sidebar.contains !== 'function' || !sidebar.contains(row)) return undefined
+      // Ignore row action buttons (rename, delete, …) and other controls inside the row.
+      const action = element.closest('button, a[href], input, textarea, select, [contenteditable="true"], [role="button"], [role="menuitem"]')
+      if (action && action !== row) return undefined
+      return sessionIdFromRowKey(row.getAttribute('data-row-key'))
+    } catch (error) { return undefined }
+  }
+
   function onSidebarPointer(event) {
     try {
+      if (event && typeof event.button === 'number' && event.button !== 0) return
       const snapshot = engine.getSnapshot()
-      if (!snapshot.enabled || snapshot.position !== 'video') return
+      if (!snapshot.enabled) return
       const layout = getLayout()
       const sidebar = layout && layout.sidebar
       const target = event && event.target
       if (!sidebar || !target || typeof sidebar.contains !== 'function' || !sidebar.contains(target)) return
-      // Remember that the user chose the sidebar while this running conversation was on screen.
-      // Navigating to a panel unmounts the probe (and its pin); if they come back to the same
-      // conversation while it is still running, refreshObserved restores this manual pin so the
-      // layer/status stays "已切回会话" instead of bouncing back to the video a second later.
-      pendingSessionPinFor = lastProbeId !== undefined && snapshot.phase === 'running' ? lastProbeId : null
-      engine.command('hide')
+      const pickedSession = sidebarSessionRowId(target, sidebar)
+      if (snapshot.position === 'video') {
+        // Remember which conversation the user picked so its probe sees the manual pin on mount.
+        // Navigating to a panel unmounts the probe (and its pin); if they come back to the same
+        // conversation while it is still running, refreshObserved restores this manual pin so the
+        // layer/status stays "已切回会话" instead of bouncing back to the video a second later.
+        if (pickedSession !== undefined) pendingSessionPinFor = pickedSession
+        else pendingSessionPinFor = lastProbeId !== undefined && snapshot.phase === 'running' ? lastProbeId : null
+        engine.command('hide')
+        return
+      }
+      // While reading the Coffice panel (or its dialog) on top of a conversation layer, clicking
+      // another conversation should open it, not be pulled back into Coffice by the still-running
+      // session's automatic switch on the next status tick.
+      if (pickedSession !== undefined && (dialogOpen || currentPanelId() === PANEL_ID)) {
+        pendingSessionPinFor = pickedSession
+      }
     } catch (error) {}
   }
 
@@ -1996,6 +2063,47 @@ function setupRuntime(ctx) {
       const snap = info && typeof info.getSnapshot === 'function' ? info.getSnapshot() : null
       return snap ? snap.activePanelId : undefined
     } catch (error) { return undefined }
+  }
+
+  function attentionSessionIds() {
+    try {
+      const list = ctx.sessions && ctx.sessions.list
+      const snap = list && typeof list.getSnapshot === 'function' ? list.getSnapshot() : null
+      return snap && Array.isArray(snap.ids) ? snap.ids : []
+    } catch (error) { return [] }
+  }
+
+  // Coffice should never keep a conversation waiting for attention hidden behind it. While
+  // Coffice is showing (the video layer, its settings panel, or a dialog), another conversation
+  // that already has a pending interaction, a failed run, or an unread result takes priority.
+  // The conversation already on screen is excluded so unread state cannot re-open it every tick.
+  function syncAttention() {
+    if (!statusService || typeof statusService.getSnapshot !== 'function') return
+    const snapshot = engine.getSnapshot()
+    if (!supported || !snapshot.enabled) return
+    if (!dialogOpen && currentPanelId() !== PANEL_ID && snapshot.position !== 'video') return
+    const viewedId = activeProbeId !== undefined ? activeProbeId : lastProbeId
+    if (viewedId === undefined) return
+    let current
+    try { current = statusService.getSnapshot() } catch (error) { return }
+    const target = pickAttention(current, attentionSessionIds(), viewedId)
+    if (!target) return
+    // Setting the pin below can itself publish a status change from openSession(). Do not
+    // re-enter this handler for the same target until its probe has had a chance to mount.
+    if (pendingSessionPinFor === target) return
+    pendingSessionPinFor = target
+    // If another session is about to replace a video that is still on top, take the video down
+    // first. setSession() clears this pin when the newly opened session mounts; leaving the old
+    // layer up would briefly show the previous Coffice over the conversation we are switching to.
+    // When the target is the session already on screen, its observe() above has already queued the
+    // normal automatic hide, so do not add a manual pin that would survive a pending approval.
+    if (snapshot.position === 'video' && target !== activeProbeId) engine.command('hide')
+    closeDialog()
+    try {
+      ctx.uiWorkspace.openSession(target)
+    } catch (error) {
+      if (pendingSessionPinFor === target) pendingSessionPinFor = null
+    }
   }
 
   const runtimeActions = {
@@ -2028,7 +2136,7 @@ function setupRuntime(ctx) {
     if (action === 'retry') reloadGuest()
   })
   gear.addEventListener('click', () => { if (dialogOpen) closeDialog(); else openDialog() })
-  refreshBtn.addEventListener('click', () => reloadGuest())
+  refreshBtn.addEventListener('click', () => refreshGuest())
 
   const onKeyDown = (event) => {
     if (event && event.key === 'Escape' && dialogOpen) {
@@ -2100,11 +2208,13 @@ function setupRuntime(ctx) {
   let offStatus = null
   let statusPoll = null
   if (statusService && typeof statusService.subscribe === 'function') {
-    offStatus = statusService.subscribe(() => { refreshObserved() })
+    syncAttention()
+    const onStatus = () => { refreshObserved(); syncAttention() }
+    offStatus = statusService.subscribe(onStatus)
     // uiSession.sessionStatus normally notifies on every transition. Keep a cheap safety poll
     // as well: a missed "running → false" notification would otherwise leave the capsule stuck
     // on "干活中" after the run has finished. observe() is idempotent for an unchanged status.
-    try { statusPoll = win.setInterval(refreshObserved, 500) } catch (error) { statusPoll = null }
+    try { statusPoll = win.setInterval(onStatus, 500) } catch (error) { statusPoll = null }
   }
 
   // --- snapshot -> DOM / host ---------------------------------------------------------------

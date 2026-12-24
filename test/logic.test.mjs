@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_PREFS, DEBOUNCE_MS, DOUYIN_URL, normalizePrefs, validateCustomUrl, normalizeRuleImportUrl, resolveUrl,
   phaseOfStatus, decide, createEngine, workspaceKeyFor, isToggleShortcut,
+  sessionIdFromRowKey, pickAttention, refreshGuestAction,
   normalizeCustomRules, normalizeUserRooms, normalizeResources, parseRuleRequires,
   resolveRuleResources, workspaceToStored, workspaceFromStored, exportRoomPack, parseRoomPack,
   RULE_GROUPS, DEFAULT_RULE_GROUPS, ruleGroupEnabled,
@@ -454,4 +455,73 @@ test('GM_* shims read initial values, persist mutations as console payloads and 
 test('login slot still produces a separate workspace key', () => {
   assert.equal(workspaceKeyFor(''), 'dsh-coffice')
   assert.notEqual(workspaceKeyFor('a'), workspaceKeyFor('b'))
+})
+
+test('sessionIdFromRowKey reads only session rows', () => {
+  assert.equal(sessionIdFromRowKey('session:abc-123'), 'abc-123')
+  assert.equal(sessionIdFromRowKey('session:session_1'), 'session_1')
+  for (const key of [undefined, null, 42, '', 'session:', 'workspace:abc', 'abc']) {
+    assert.equal(sessionIdFromRowKey(key), undefined)
+  }
+})
+
+test('pickAttention reports any session needing attention, preferring pending over failure over unread', () => {
+  const running = { running: true, completionUnread: false, completionFailed: false }
+  const failed = { running: false, completionUnread: true, completionFailed: true }
+  const unread = { running: false, completionUnread: true, completionFailed: false }
+  const pending = { running: false, pendingInteraction: { kind: 'approval' }, completionUnread: false, completionFailed: false }
+  const current = new Map([['a', failed], ['b', pending], ['c', running], ['d', unread]])
+  const withoutPending = new Map([['a', failed], ['c', running], ['d', unread]])
+
+  assert.equal(pickAttention(current, ['c', 'b', 'a', 'd']), 'b')
+  assert.equal(pickAttention(current, ['c', 'a', 'd', 'b']), 'b')
+  assert.equal(pickAttention(current, ['c', 'a', 'd'], 'b'), 'a', 'failure outranks unread regardless of sidebar order')
+  assert.equal(pickAttention(current, ['c', 'd', 'a'], 'b'), 'a', 'priority beats sidebar order')
+  assert.equal(pickAttention(withoutPending, ['c', 'd'], 'a'), 'd')
+  assert.equal(pickAttention(withoutPending, ['c', 'd', 'a'], 'a'), 'd')
+  assert.equal(pickAttention(new Map([['a', failed], ['c', running]]), ['c', 'a'], 'a'), null)
+  assert.equal(pickAttention(withoutPending, ['c'], undefined), 'a', 'map entries outside the sidebar still count')
+  assert.equal(pickAttention(current, ['c', 'a', 'd'], 'a'), 'b')
+})
+
+test('pickAttention excludes the conversation already on screen and survives stale attention flags', () => {
+  const running = { running: true }
+  const pending = { pendingInteraction: { kind: 'approval' } }
+  const unread = { completionUnread: true, completionFailed: false }
+  const current = new Map([
+    ['running', running],
+    ['stale-failure', { completionUnread: false, completionFailed: true }],
+    ['resolved-pending', { pendingInteraction: null, completionUnread: false, completionFailed: false }],
+    ['invalid', null],
+    ['unread', unread],
+    ['pending', pending],
+  ])
+
+  assert.equal(pickAttention(null, ['pending']), null)
+  assert.equal(pickAttention(new Map(), ['pending']), null)
+  const quiet = new Map([
+    ['running', running],
+    ['stale-failure', { completionUnread: false, completionFailed: true }],
+    ['resolved-pending', { pendingInteraction: null, completionUnread: false, completionFailed: false }],
+    ['invalid', null],
+  ])
+  assert.equal(pickAttention(quiet, ['running', 'stale-failure', 'resolved-pending', 'invalid']), null)
+  assert.equal(pickAttention(current, ['running', 'unread', 'pending'], 'pending'), 'unread')
+  assert.equal(pickAttention(current, ['running', 'unread', 'pending'], 'unread'), 'pending')
+  assert.equal(pickAttention(current, ['running', 'unread', 'pending'], 'running'), 'pending')
+  assert.equal(pickAttention(new Map([['extra', unread]]), ['running']), 'extra')
+})
+
+test('refreshGuestAction separates starting, restarting, waiting, and reloading', () => {
+  const base = { hasHost: true, hostReady: true, nativeMode: true, nativeState: 'ready', failed: false }
+  assert.equal(refreshGuestAction({ ...base, hasHost: false }), 'start')
+  assert.equal(refreshGuestAction({ ...base, hostReady: false }), 'restart')
+  assert.equal(refreshGuestAction({ ...base, failed: true }), 'restart')
+  assert.equal(refreshGuestAction({ ...base, nativeState: 'starting' }), 'wait')
+  assert.equal(refreshGuestAction({ ...base, nativeState: 'loading' }), 'wait')
+  assert.equal(refreshGuestAction({ ...base, nativeState: 'idle' }), 'wait')
+  assert.equal(refreshGuestAction(base), 'reload')
+  assert.equal(refreshGuestAction({ ...base, nativeMode: false, hostReady: false }), 'none')
+  assert.equal(refreshGuestAction({ ...base, nativeMode: false, failed: true }), 'none')
+  assert.equal(refreshGuestAction({ ...base, nativeMode: false, nativeState: 'loading' }), 'reload')
 })

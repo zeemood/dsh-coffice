@@ -554,6 +554,67 @@ export function isToggleShortcut(event) {
   return code === 'KeyD' || key === 'd'
 }
 
+/** Session ID of a workspace sidebar row, or undefined for workspace/other rows. */
+export function sessionIdFromRowKey(key) {
+  if (typeof key !== 'string' || !key.startsWith('session:')) return undefined
+  const id = key.slice('session:'.length)
+  return id.length > 0 ? id : undefined
+}
+
+function attentionKind(status) {
+  if (!status || typeof status !== 'object') return null
+  if (status.pendingInteraction !== undefined && status.pendingInteraction !== null) return 'pending'
+  if (status.completionUnread !== true) return null
+  // DSH only marks completionFailed on an unread completion; treat a failure as more
+  // urgent than an ordinary unread result.
+  return status.completionFailed === true ? 'failed' : 'unread'
+}
+
+/**
+ * Find the session that currently needs the user's attention. Any pending approval or
+ * question wins over a failed completion, which wins over an ordinary unread result.
+ * `excludeId` is the conversation already on screen; it must never pull focus from itself.
+ * Ties keep the sidebar order, and status-map entries absent from the sidebar still count.
+ */
+export function pickAttention(current, ids, excludeId) {
+  if (!current || typeof current.get !== 'function') return null
+  const order = ids && typeof ids[Symbol.iterator] === 'function' ? ids : current.keys()
+  const rank = { pending: 0, failed: 1, unread: 2 }
+  let picked = null
+  let pickedRank = 3
+  const seen = new Set()
+  function consider(id) {
+    if (id === excludeId) return
+    const kind = attentionKind(current.get(id))
+    if (!kind || rank[kind] >= pickedRank) return
+    picked = id
+    pickedRank = rank[kind]
+  }
+  for (const id of order) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    consider(id)
+    if (pickedRank === 0) break
+  }
+  if (pickedRank !== 0) {
+    for (const id of current.keys()) {
+      if (!seen.has(id)) consider(id)
+      if (pickedRank === 0) break
+    }
+  }
+  return picked
+}
+
+/** Decide how the refresh button should recover/refresh the current guest. */
+export function refreshGuestAction(state) {
+  const { hasHost, hostReady, nativeMode, nativeState, failed } = state || {}
+  if (!hasHost) return 'start'
+  if (!hostReady || failed === true) return nativeMode ? 'restart' : 'none'
+  // The native helper exits when reload is sent before its document is ready.
+  if (nativeMode && nativeState !== 'ready') return 'wait'
+  return 'reload'
+}
+
 /** Raw browser-side phase: a pending interaction always wins over running. */
 export function phaseOfStatus(status) {
   if (status === undefined || status === null) return 'idle'

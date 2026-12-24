@@ -340,6 +340,9 @@ function setupRuntime(ctx) {
   let lastProbeId
   const mountedProbes = new Map()
   let activeProbeId
+  let submissionWatchId
+  let submissionWatchUnsub = null
+  let knownSubmissionIds = new Set()
 
   // Login slots are persisted in settings.json (never localStorage). Rotating gives a fresh
   // in-memory DSH webview partition without touching cookies in other partitions.
@@ -2184,7 +2187,59 @@ function setupRuntime(ctx) {
   }
 
   // --- session probe / current viewed session ------------------------------------------------
+  function stopSubmissionWatch() {
+    if (submissionWatchUnsub) {
+      try { submissionWatchUnsub() } catch (error) {}
+      submissionWatchUnsub = null
+    }
+    submissionWatchId = undefined
+    knownSubmissionIds = new Set()
+  }
+
+  // Sending a message is the only thing that may start an automatic switch to Coffice.
+  // The session face publishes locally accepted prompt echoes in `pendingSubmissions`.
+  // Subscribe to the viewed session and arm the engine only for newly accepted request ids.
+  function syncSubmissionWatch() {
+    if (activeProbeId === undefined) {
+      stopSubmissionWatch()
+      return
+    }
+    if (submissionWatchId === activeProbeId && submissionWatchUnsub) return
+    stopSubmissionWatch()
+    let binding
+    try {
+      binding = ctx.sessions && typeof ctx.sessions.binding === 'function' ? ctx.sessions.binding(activeProbeId) : undefined
+    } catch (error) { binding = undefined }
+    const session = binding && binding.session
+    if (!session || typeof session.getSnapshot !== 'function' || typeof session.subscribe !== 'function') return
+    submissionWatchId = activeProbeId
+    const seen = knownSubmissionIds
+    const collect = (snapshot) => {
+      const fresh = unseenSubmissionIds(seen, snapshot && snapshot.pendingSubmissions)
+      for (const id of fresh) seen.add(id)
+      return fresh.length > 0
+    }
+    // Existing echoes are the baseline. A send that happened before this view was opened
+    // must not pull the user into Coffice.
+    try { collect(session.getSnapshot()) } catch (error) {}
+    try {
+      submissionWatchUnsub = session.subscribe(() => {
+        if (disposed || submissionWatchId !== activeProbeId) return
+        let snapshot
+        try { snapshot = session.getSnapshot() } catch (error) { return }
+        if (collect(snapshot)) {
+          try { engine.messageSubmitted() } catch (error) {}
+        }
+      })
+    } catch (error) {
+      submissionWatchUnsub = null
+      submissionWatchId = undefined
+      knownSubmissionIds = new Set()
+    }
+  }
+
   function refreshObserved() {
+    syncSubmissionWatch()
     if (activeProbeId === undefined || !statusService) return
     const map = statusService.getSnapshot()
     const status = map && typeof map.get === 'function' ? map.get(activeProbeId) : undefined
@@ -2212,6 +2267,7 @@ function setupRuntime(ctx) {
     mountedProbes.set(id, (mountedProbes.get(id) || 0) + 1)
     activeProbeId = id
     engine.setSession(id)
+    syncSubmissionWatch()
     refreshObserved()
   }
   function unmountProbe(id) {
@@ -2222,6 +2278,7 @@ function setupRuntime(ctx) {
     const keys = Array.from(mountedProbes.keys())
     activeProbeId = keys.length > 0 ? keys[keys.length - 1] : undefined
     engine.setSession(activeProbeId)
+    syncSubmissionWatch()
     refreshObserved()
   }
   let offStatus = null
@@ -2617,6 +2674,7 @@ function setupRuntime(ctx) {
     if (disposed) return
     disposed = true
     pendingSessionPinFor = null
+    stopSubmissionWatch()
     if (typeof stopProbe === 'function') { try { stopProbe() } catch (error) {} stopProbe = null }
     try { unsubscribe() } catch (error) {}
     try { unsubPersist() } catch (error) {}

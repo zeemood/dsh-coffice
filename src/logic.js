@@ -615,6 +615,20 @@ export function refreshGuestAction(state) {
   return 'reload'
 }
 
+/** Accepted prompt echoes that were not present on the previous snapshot baseline. */
+export function unseenSubmissionIds(seen, pendingSubmissions) {
+  const fresh = []
+  const found = new Set()
+  if (!seen || typeof seen.has !== 'function' || !pendingSubmissions || typeof pendingSubmissions[Symbol.iterator] !== 'function') return fresh
+  for (const submission of pendingSubmissions) {
+    const id = submission && submission.requestId
+    if (typeof id !== 'string' || id === '' || seen.has(id) || found.has(id)) continue
+    found.add(id)
+    fresh.push(id)
+  }
+  return fresh
+}
+
 /** Raw browser-side phase: a pending interaction always wins over running. */
 export function phaseOfStatus(status) {
   if (status === undefined || status === null) return 'idle'
@@ -695,6 +709,9 @@ export function createEngine(options = {}) {
   let sawRunning = false
   let pins = null
   let autoPosition = 'session'
+  // Opening a running session is not a request to leave it. Only an accepted message
+  // submission may start the automatic switch to the video layer.
+  let messageTriggered = false
   let timerId = null
   let timerTarget = null
   let health = { loading: false, error: null, hint: null, playing: false, muted: null }
@@ -711,7 +728,7 @@ export function createEngine(options = {}) {
 
   function autoDesired() {
     if (!prefs.enabled) return 'session'
-    if (prefs.autoSwitch && !prefs.dnd && phase === 'running') return 'video'
+    if (prefs.autoSwitch && !prefs.dnd && phase === 'running' && messageTriggered) return 'video'
     return 'session'
   }
 
@@ -788,6 +805,17 @@ export function createEngine(options = {}) {
     publish()
   }
 
+  /** The user sent a message in the currently viewed session; allow one auto entry for this run. */
+  function messageSubmitted() {
+    if (!prefs.enabled || !prefs.autoSwitch || prefs.dnd) return false
+    messageTriggered = true
+    // A follow-up sent while this run is active is an explicit request even if the
+    // user had previously chosen to stay in the conversation view.
+    if (phase === 'running' && pins === 'session') pins = null
+    recompute()
+    return true
+  }
+
   /** Feed the raw SessionStatus of the currently viewed session (or undefined/null for none). */
   function observe(status) {
     const raw = phaseOfStatus(status)
@@ -804,9 +832,11 @@ export function createEngine(options = {}) {
         }
       }
     } else if (raw === 'waiting') {
+      messageTriggered = false
       phase = 'waiting'
       sawRunning = true
     } else if (phase === 'running' || phase === 'waiting') {
+      messageTriggered = false
       const failed = Boolean(status && status.completionFailed === true)
       phase = failed ? 'error' : 'done'
       sawRunning = false
@@ -827,6 +857,7 @@ export function createEngine(options = {}) {
     phase = 'idle'
     sawRunning = false
     pins = null
+    messageTriggered = false
     cancelTimer()
     // Without a mounted conversation (plugin panel, empty screen, loading) there is nothing to
     // put the video layer under: fall back to the session position so the video pauses.
@@ -837,6 +868,7 @@ export function createEngine(options = {}) {
   function setPrefs(patch) {
     const prev = prefs
     prefs = normalizePrefs({ ...prefs, ...(patch || {}) })
+    if (!prefs.enabled || !prefs.autoSwitch || prefs.dnd) messageTriggered = false
     if (prev.source !== prefs.source || prev.enabled !== prefs.enabled) {
       ruleIntent = 'pause'
       ruleMuted = null
@@ -864,6 +896,7 @@ export function createEngine(options = {}) {
       ? (pos === 'video' ? 'session' : 'video')
       : type === 'show' ? 'video' : type === 'hide' ? 'session' : null
     if (target === null) return
+    messageTriggered = false
     if (target === 'video') {
       pins = 'video'
       // Entering the room manually is an explicit request to watch, whether the
@@ -929,5 +962,5 @@ export function createEngine(options = {}) {
 
   recompute()
 
-  return { getSnapshot, subscribe, observe, setSession, setPrefs, command, setVisible, setHealth, setRulePlayback, dispose }
+  return { getSnapshot, subscribe, observe, setSession, setPrefs, command, setVisible, setHealth, setRulePlayback, messageSubmitted, dispose }
 }

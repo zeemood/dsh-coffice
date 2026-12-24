@@ -8,13 +8,13 @@
 
 > Coffice is the English name of 伴工室.
 
-Coffice is a companion for DeepSeek Harness Desktop. While the agent in your current chat is working, Coffice opens an interactive webpage behind the conversation. When a round finishes or needs your input, it pauses the page and gives the session layer back to you. If another chat needs your attention in the meantime, it switches to that chat directly. You decide when the page appears, plays, pauses, or mutes through your own rules.
+Coffice is a companion for DeepSeek Harness Desktop. When you send a message in the current chat, Coffice opens an interactive webpage behind the conversation. When a round finishes or needs your input, it pauses the page and gives the session layer back to you. If another chat needs your attention in the meantime, it switches to that chat directly. You decide when the page appears, plays, pauses, or mutes through your own rules.
 
 The plugin ships with an editable Douyin example you can try right away, and can import Coffice packages other people have made for different sites.
 
 ## Features
 
-- **Automatic switching**: Coffice appears while work is running, then pauses and returns to the session when work ends. When another chat needs approval, an answer, or a look at its result, Coffice steps aside and opens that chat. You can also switch manually with `Ctrl+Alt+D`.
+- **Automatic switching**: Coffice appears after you send a message, then pauses and returns to the session when work ends. Manually opening a chat that is already working does not auto-enter. When another chat needs approval, an answer, or a look at its result, Coffice steps aside and opens that chat. You can also switch manually with `Ctrl+Alt+D`.
 - **Five trigger points**: While working, After work, Back in session, Basic rules, and On enable.
 - **Two kinds of rules**: JavaScript running in the webpage, including Tampermonkey userscripts, and commands running on your computer.
 - **Editable and shareable**: Rules and script resources travel with a Coffice as a package. You do not need to edit plugin code.
@@ -45,7 +45,7 @@ Open **Coffice** in the sidebar to reach its settings. The tabs at the top switc
 
 - **General**
   - **Enable Coffice**: the master switch. Turning it off pauses the webpage and ends services started by the plugin.
-  - **Auto-enter while working**: shows Coffice when the current chat starts working. Turning it off still leaves manual switching available.
+  - **Auto-enter on send**: shows Coffice after you send a message in the current chat. Manually opening a chat that is already working does not auto-enter. Turning it off still leaves manual switching available.
   - **Focus mode**: stops automatic switching without affecting manual switching or the shortcut.
   - **Mute Coffice**: mutes pages only, not DSH notifications.
    - The **Toggle shortcut** (fixed to `Ctrl+Alt+D`), **Back to session**, and **Reload**. **Reload** in settings reopens the link configured for the Coffice; the refresh button in the top bar reloads whatever page is currently open in the guest.

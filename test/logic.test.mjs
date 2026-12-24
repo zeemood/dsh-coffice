@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_PREFS, DEBOUNCE_MS, DOUYIN_URL, normalizePrefs, validateCustomUrl, normalizeRuleImportUrl, resolveUrl,
   phaseOfStatus, decide, createEngine, workspaceKeyFor, isToggleShortcut,
-  sessionIdFromRowKey, pickAttention, refreshGuestAction,
+  sessionIdFromRowKey, pickAttention, refreshGuestAction, unseenSubmissionIds,
   normalizeCustomRules, normalizeUserRooms, normalizeResources, parseRuleRequires,
   resolveRuleResources, workspaceToStored, workspaceFromStored, exportRoomPack, parseRoomPack,
   RULE_GROUPS, DEFAULT_RULE_GROUPS, ruleGroupEnabled,
@@ -84,7 +84,7 @@ test('phase and shortcut helpers', () => {
   assert.ok(guest.includes('tok-1') && guest.includes('KeyD') && guest.includes('ctrlKey'))
 })
 
-test('rule-driven engine: layer auto-switches on running, playback is controlled by rules', () => {
+test('rule-driven engine: a submitted message auto-switches for that run, playback is controlled by rules', () => {
   const scheduler = makeScheduler()
   const engine = createEngine({ prefs: seeded(), scheduler, ruleDriven: true })
   const snap = () => engine.getSnapshot()
@@ -92,6 +92,10 @@ test('rule-driven engine: layer auto-switches on running, playback is controlled
   engine.observe({ running: true })
   assert.equal(snap().phase, 'running')
   assert.equal(snap().position, 'session', 'debounced before switching')
+  assert.deepEqual(scheduler.pendingMs(), [], 'watching a running session is not a send trigger')
+  scheduler.fire()
+  assert.equal(snap().position, 'session')
+  engine.messageSubmitted()
   assert.deepEqual(scheduler.pendingMs(), [DEBOUNCE_MS])
   assert.equal(snap().intent, 'pause', 'no rule has requested play yet')
   scheduler.fire()
@@ -134,6 +138,7 @@ test('rule-driven engine: manual pins, sessions and disabling', () => {
   engine.setRulePlayback('play')
   assert.equal(engine.setRulePlayback('pause'), true)
   engine.observe({ running: true })
+  engine.messageSubmitted()
   scheduler.fire()
   assert.equal(snap().position, 'video')
   assert.equal(snap().intent, 'pause')
@@ -144,6 +149,7 @@ test('rule-driven engine: manual pins, sessions and disabling', () => {
   engine.setPrefs({ autoSwitch: false })
   engine.setSession('s2')
   engine.observe({ running: true })
+  engine.messageSubmitted()
   scheduler.fire()
   assert.equal(snap().position, 'session', 'autoSwitch off keeps the session layer')
   engine.dispose()
@@ -154,6 +160,7 @@ test('rule-driven engine: manual entry plays even when an idle/done task was aut
   const engine = createEngine({ prefs: seeded(), scheduler, ruleDriven: true })
   const snap = () => engine.getSnapshot()
   engine.observe({ running: true })
+  engine.messageSubmitted()
   scheduler.fire()
   assert.equal(snap().position, 'video')
   engine.setRulePlayback('play')
@@ -167,6 +174,68 @@ test('rule-driven engine: manual entry plays even when an idle/done task was aut
   assert.equal(snap().intent, 'play', 'manual entry must be watchable after 收工自动暂停')
   assert.equal(snap().mode, 'auto-play')
   engine.dispose()
+})
+
+test('rule-driven engine: a sent message switches in, a manual return cancels until the next send', () => {
+  const scheduler = makeScheduler()
+  const engine = createEngine({ prefs: seeded(), scheduler, ruleDriven: true })
+  const snap = () => engine.getSnapshot()
+  engine.setSession('s1')
+  engine.observe({ running: true })
+  scheduler.fire()
+  assert.equal(snap().position, 'session', 'opening an already-running session stays put')
+  engine.messageSubmitted()
+  scheduler.fire()
+  assert.equal(snap().position, 'video')
+  engine.command('hide')
+  scheduler.fire()
+  assert.equal(snap().position, 'session', 'the user can leave the video layer during the run')
+  engine.messageSubmitted()
+  scheduler.fire()
+  assert.equal(snap().position, 'video', 'another sent message may switch in again')
+  engine.dispose()
+})
+
+test('rule-driven engine: a message trigger belongs to one run and expires on waiting or completion', () => {
+  const scheduler = makeScheduler()
+  const engine = createEngine({ prefs: seeded(), scheduler, ruleDriven: true })
+  const snap = () => engine.getSnapshot()
+  engine.setSession('s1')
+  engine.observe({ running: true })
+  engine.messageSubmitted()
+  engine.observe({ running: false, pendingInteraction: { id: 'approval-1' } })
+  scheduler.fire()
+  assert.equal(snap().position, 'session', 'waiting for approval goes back to the session')
+  engine.observe({ running: true })
+  scheduler.fire()
+  assert.equal(snap().position, 'session', 'continuing after approval is not a new send')
+  engine.observe({ running: false })
+  engine.messageSubmitted()
+  engine.observe({ running: true })
+  scheduler.fire()
+  assert.equal(snap().position, 'video')
+  engine.observe({ running: false })
+  scheduler.fire()
+  assert.equal(snap().position, 'session')
+  engine.observe({ running: true })
+  scheduler.fire()
+  assert.equal(snap().position, 'session', 'a later run started externally does not auto-enter')
+  engine.dispose()
+})
+
+test('pending submission watcher reports only unseen request ids', () => {
+  const seen = new Set(['old'])
+  const pending = [
+    { requestId: 'old' },
+    { requestId: 'fresh-1' },
+    { requestId: 'fresh-1' },
+    { requestId: 'fresh-2' },
+    null,
+    {},
+  ]
+  assert.deepEqual(unseenSubmissionIds(seen, pending), ['fresh-1', 'fresh-2'])
+  assert.equal(unseenSubmissionIds(new Set(), undefined).length, 0)
+  assert.equal(unseenSubmissionIds(new Set(), []).length, 0)
 })
 
 test('legacy decision table still has safe behaviour when ruleDriven is false', () => {

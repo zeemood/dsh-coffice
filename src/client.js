@@ -312,6 +312,7 @@ function setupRuntime(ctx) {
   let playbackTimer = null
   let lastPlaySig = ''
   let lastPlayTry = 0
+  let nativeRestartCount = 0
   let lastPrefs = null
   let disposed = false
   let painted = null
@@ -1788,6 +1789,7 @@ function setupRuntime(ctx) {
       clearPlaybackTimer()
       playbackTimer = setInterval(() => { syncPlayback(false) }, PAUSE_TICK_MS)
       thisHost.ready = true
+      nativeRestartCount = 0
       lastPlaySig = ''
       engine.setHealth({ loading: false, error: null, playing: false, muted: null })
       installGuestShortcut(thisHost)
@@ -1840,6 +1842,23 @@ function setupRuntime(ctx) {
         }, RELOAD_DELAY_MS)
         return
       }
+      // Native helpers can disappear after sleep/resume, a WebView2 crash, or a host bundle
+      // re-apply. The native adapter reports that as errorCode -1 and never recovers by itself.
+      // Keep retrying in the background with a small bounded budget so an idle panel heals
+      // instead of staying on "加载失败" until the user clicks 重试.
+      if (nativeMode && code === -1 && nativeRestartCount < 4) {
+        nativeRestartCount += 1
+        if (thisHost.retryTimer) clearTimeout(thisHost.retryTimer)
+        engine.setHealth({ loading: true, error: null, hint: null, playing: false })
+        thisHost.retryTimer = setTimeout(() => {
+          thisHost.retryTimer = null
+          if (host !== thisHost || thisHost.disposed) return
+          if (!engine.getSnapshot().enabled) { nativeRestartCount = 0; return }
+          reloadGuest()
+        }, Math.min(10000, RELOAD_DELAY_MS * nativeRestartCount))
+        return
+      }
+      nativeRestartCount = 0
       engine.setHealth({ loading: false, error: 'load:' + code, playing: false })
     })
 

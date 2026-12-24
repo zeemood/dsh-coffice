@@ -33,3 +33,7 @@ coverage/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local documentation work records
+docs/screenshots/
+docs/superpowers/

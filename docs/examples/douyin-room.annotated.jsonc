@@ -1,0 +1,133 @@
+// 带注释的伴工室示例（JSONC，仅供阅读/复制后编辑）。
+// 本文件中的 // 注释不是合法 JSON，不能原样导入。去掉注释，
+// 或对照 ../seed/rooms/douyin/room.json 的合法 JSON 使用。
+// 字段指南：docs/coffice-authoring.md
+{
+  // 格式标记：v2 是当前导出的房间格式（不是旧的带 room 包装的 v1 包）。
+  "format": "dsh-coffice.room.v2",
+
+  // 必填，小写字母/数字/连字符，首字符必须小写字母或数字，最长 32 字符。
+  // 它也是配置档案里的目录名；相同 id 再次导入会先确认是否覆盖。
+  "id": "douyin",
+
+  // 标签页上显示的名字。省略会用网址的主机名；最长 40 字符。
+  "label": "抖音",
+
+  // 可选说明，最长 200 字符。只用于展示，不影响行为。
+  "desc": "抖音推荐 / 关注页的示例伴工室。下面的规则和资源文件都可以编辑、增删。",
+
+  // 必填，打开的公网 HTTP(S) 地址。room.json 中不能写 127.0.0.1/localhost
+  // 或局域网地址；红果短剧这种由受信任插件提供的 loopback 房间例外，
+  // 它的本机地址由 Coffice 的 provider 状态给出，不在这个文件里填写。
+  "url": "https://www.douyin.com/?recommend=1&from_nav=1",
+
+  // 保留布尔标记，导入/导出会保存。当前不参与规则触发、页面行为或
+  // 浏览器登录状态；网页视图有独立数据目录，登录状态由它保存。
+  "login": true,
+
+  // 五组总开关，省略时默认为 true；也可以逐组关闭。
+  // 单条规则仍需 enabled=true、总开关打开且所在组打开才会触发。
+  "ruleGroups": {
+    // 干活时：当前对话开始工作、伴工室在对话上方时触发。
+    "working": true,
+    // 结束后：一轮工作完成或出错时触发。
+    "after": true,
+    // 回到会话后：只响应用户手动切回，收工/审批等自动退回不触发。
+    "returnSession": true,
+    // 基本规则：每次网页加载时运行；重新打开本组会补跑脚本。
+    "basic": true,
+    // 启用时：总开关从关到开时执行一次。
+    "switchOn": true
+  },
+
+  // 规则按五组分类，每组数组最多 24 条，同组 id 不能重复。
+  // 每种规则共有：id、type(script|command；缺省/其它值按 script)、
+  // name(≤80，省略有默认名)、enabled(默认 true)。超出限制或 id 无效的规则被跳过。
+  "rules": {
+    "working": [
+      {
+        // 同组内唯一；允许字母、数字、下划线和连字符，最长 64 字符。
+        "id": "douyin-autoPlay",
+        // 不写 type 时默认为 script；脚本内容放在 source，最长 512,000 字符。
+        "type": "script",
+        "name": "开工自动开演",
+        "enabled": true,
+        // @require ./resources/... 会从本伴工室的 resources/ 目录加载资源。
+        // 普通脚本也可带 @match/@include/@exclude 和 GM_* 等用户脚本能力。
+        "source": "// @require ./resources/douyin-actions.js\n// 干活时把视频浮到最上面并开始播放；是否静音由「开工自动静音」规则控制。\nstartDouyinPlayback();\n"
+      },
+      {
+        "id": "douyin-autoMute",
+        "type": "script",
+        "name": "开工自动静音",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-actions.js\n// 干活时静音播放；关掉这条规则即可恢复有声播放。\nstartDouyinPlayback({ muted: true });\n"
+      }
+    ],
+    "after": [
+      {
+        "id": "douyin-autoPause",
+        "type": "script",
+        "name": "收工自动暂停",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-actions.js\n// 这一轮干活结束后暂停视频。\nstopDouyinPlayback();\n"
+      }
+    ],
+    "returnSession": [
+      {
+        "id": "douyin-pauseOnReturn",
+        "type": "script",
+        "name": "回会话后暂停播放",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-actions.js\n// 回到会话层后暂停伴工室里的播放（例如视频在后台继续播时）。\nstopDouyinPlayback();\n"
+      }
+    ],
+    "basic": [
+      {
+        "id": "douyin-autoContinue",
+        "type": "script",
+        "name": "自动连播",
+        "enabled": true,
+        "source": "// 像篡改猴脚本一样在伴工室网页加载完成后执行。\n// 不想自动连播时把 true 改成 false，或直接禁用/删除这条规则。\ncoffice.setAutoContinue(true);\n"
+      },
+      {
+        "id": "douyin-skip-ad",
+        "type": "script",
+        "name": "跳过广告",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-skip-ad.user.js\n// 只跳过推荐流里的广告，不影响直播。\n"
+      },
+      {
+        "id": "douyin-skip-live",
+        "type": "script",
+        "name": "跳过直播",
+        "enabled": true,
+        "source": "// @require ./resources/douyin-skip-live.user.js\n// 只跳过推荐流里的直播，不影响广告。\n"
+      }
+    ],
+    "switchOn": [
+      {
+        "id": "douyin-ready",
+        "type": "script",
+        "name": "开工前检查页面",
+        "enabled": true,
+        "source": "// 总开关从关到开时执行一次。这里可以做页面检查、准备环境或调用 coffice.pause()。\n"
+      }
+    ]
+  },
+
+  // 可选资源。导出为 .zip 时不在这里，而是放在 resources/ 文件里；
+  // 直接粘贴 JSON 时可用 "resources": { "resources/helper.js": "内容" }。
+  // 只接受 resources/ 开头的相对路径（字母/数字/._-，不能有 ..），最多
+  // 32 个文件、每个 64 KB、合计 256 KB；@require 的远程脚本上限 512 KB。
+  // 资源不会导出 GM_* 存储、远程缓存、总设置或登录状态。
+  "resources": {}
+
+  // 本文件没有展示 command 规则，字段备忘：
+  // { "id": "my-job", "type": "command", "name": "启动本地服务",
+  //   "enabled": true, "command": "my-service.exe", "service": true }
+  // command 必填、单行、最多 2,000 字符（不能含 NUL/CR/LF）；source 只用于 script。
+  // service:true 表示持续运行的服务，规则禁用/删除、伴工室删除或总开关关闭时结束；
+  // 普通命令每次触发前都会要求确认。普通脚本忽略 service 字段。
+  // 未知字段会被忽略；provider/localUrl 由 Coffice 内部填写，不能手写来获得本机访问权限。
+}

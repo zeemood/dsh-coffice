@@ -640,6 +640,42 @@ export function pickAttention(current, ids, excludeId) {
   return picked
 }
 
+/**
+ * DSH hides unread/completionFailed for the open main-view Session while the page is
+ * visible and focused. Coffice's overlay leaves that view open underneath it, so a
+ * run that ends behind the overlay needs an explicit completion candidate here.
+ * Only mark it when it had no stronger attention already (for example, a pending
+ * approval) so its priority does not move down.
+ */
+export function withCompletionAttention(current, sessionId) {
+  if (!current || typeof current.get !== 'function' || sessionId === undefined || sessionId === null) return current
+  const status = current.get(sessionId)
+  if (!status || typeof status !== 'object' || attentionKind(status) !== null) return current
+  const next = new Map(current)
+  next.set(sessionId, { ...status, completionUnread: true })
+  return next
+}
+
+/**
+ * DSH also hides an open main-view Session's completion while Coffice still covers it.
+ * A running → stopped transition tells us that Session finished behind the overlay even
+ * though the status table no longer carries an unread reminder. Do this for every
+ * Session, not only the guest's active one: the Coffice settings panel can replace the
+ * conversation while DSH still keeps that conversation as its open main view.
+ */
+export function withFinishedAttention(current, previous) {
+  if (!current || typeof current.get !== 'function'
+    || !previous || typeof previous.entries !== 'function') return current
+  let next = current
+  for (const [id, status] of previous) {
+    const now = current.get(id)
+    if (status && status.running === true && now && now.running === false) {
+      next = withCompletionAttention(next, id)
+    }
+  }
+  return next
+}
+
 /** Decide how the refresh button should recover/refresh the current guest. */
 export function refreshGuestAction(state) {
   const { hasHost, hostReady, nativeMode, nativeState, failed } = state || {}

@@ -354,6 +354,7 @@ function setupRuntime(ctx) {
   let lastProbeId
   const mountedProbes = new Map()
   let activeProbeId
+  let lastAttentionStatuses = null
   let submissionWatchId
   let submissionWatchUnsub = null
   let knownSubmissionIds = new Set()
@@ -2195,30 +2196,34 @@ function setupRuntime(ctx) {
   }
 
   // Coffice should never keep a conversation waiting for attention hidden behind it. While
-  // Coffice is showing (the video layer, its settings panel, or a dialog), another conversation
-  // that already has a pending interaction, a failed run, or an unread result takes priority.
-  // The conversation already on screen is excluded so unread state cannot re-open it every tick.
+  // Coffice is showing (the video layer, its settings panel, or a dialog), any conversation
+  // that has a pending interaction, a failed run, or an unread result takes priority. This
+  // includes the conversation underneath the video layer and the last conversation when a
+  // Coffice panel replaced it: neither is actually being read while Coffice covers the view.
   function syncAttention() {
     if (!statusService || typeof statusService.getSnapshot !== 'function') return
+    let current
+    try { current = statusService.getSnapshot() } catch (error) { return }
+    // DSH hides completionUnread/completionFailed for the Session left open in the main view.
+    // Keep the previous running values ourselves so a running → stopped transition behind
+    // Coffice still brings the user back for the completion (including a failed one, whose
+    // failure flag DSH also hides for the viewed Session).
+    const previous = lastAttentionStatuses
+    lastAttentionStatuses = current
+    current = withFinishedAttention(current, previous)
     const snapshot = engine.getSnapshot()
     if (!supported || !snapshot.enabled) return
     if (!dialogOpen && currentPanelId() !== PANEL_ID && snapshot.position !== 'video') return
-    const viewedId = activeProbeId !== undefined ? activeProbeId : lastProbeId
-    if (viewedId === undefined) return
-    let current
-    try { current = statusService.getSnapshot() } catch (error) { return }
-    const target = pickAttention(current, attentionSessionIds(), viewedId)
+    const target = pickAttention(current, attentionSessionIds())
     if (!target) return
     // Setting the pin below can itself publish a status change from openSession(). Do not
     // re-enter this handler for the same target until its probe has had a chance to mount.
     if (pendingSessionPinFor === target) return
     pendingSessionPinFor = target
-    // If another session is about to replace a video that is still on top, take the video down
-    // first. setSession() clears this pin when the newly opened session mounts; leaving the old
-    // layer up would briefly show the previous Coffice over the conversation we are switching to.
-    // When the target is the session already on screen, its observe() above has already queued the
-    // normal automatic hide, so do not add a manual pin that would survive a pending approval.
-    if (snapshot.position === 'video' && target !== activeProbeId) engine.command('hide')
+    // Take the video down explicitly even when its Session is already the active probe. A
+    // manually opened video has pins === 'video', which otherwise keeps it on top regardless
+    // of observe(); an automatic one may also still be inside its debounce window.
+    if (snapshot.position === 'video') engine.command('hide')
     closeDialog()
     try {
       ctx.uiWorkspace.openSession(target)

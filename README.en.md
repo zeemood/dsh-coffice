@@ -14,7 +14,7 @@ The plugin ships with an editable Douyin example you can try right away, and can
 
 ## Features
 
-- **Automatic switching**: Coffice appears after you send a message, then pauses and returns to the session when work ends. Manually opening a chat that is already working does not auto-enter. When another chat needs approval, an answer, or a look at its result, Coffice steps aside and opens that chat. You can also switch manually with `Ctrl+Alt+D`.
+- **Automatic switching**: Coffice appears after you send a message, then pauses and returns to the session when work ends. Manually opening a chat that is already working does not auto-enter. While Coffice covers the conversation area, any chat—including the one still running underneath the video layer—that needs approval, an answer, a look at its result, or has failed makes Coffice step aside and opens that chat. You can also switch manually with `Ctrl+Alt+D`.
 - **Five trigger points**: While working, After work, Back in session, Basic rules, and On enable.
 - **Two kinds of rules**: JavaScript running in the webpage, including Tampermonkey userscripts, and commands running on your computer.
 - **Highly customizable**: Edit each Coffice's five rule groups, page scripts, userscript resources, local commands, and services independently. Import a `.zip`, a `room.json`, or pasted JSON to add a different setup without changing plugin code. See the [authoring guide](docs/coffice-authoring.en.md) and [annotated example](docs/examples/douyin-room.annotated.jsonc).

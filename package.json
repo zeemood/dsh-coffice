@@ -1,19 +1,29 @@
 {
   "name": "dsh-coffice",
   "version": "0.3.0",
-  "description": "Coffice — a companion workspace for DeepSeek Harness Desktop. Show a webpage behind the conversation while the agent works, with editable rules, userscripts and local resources.",
+  "description": "Coffice (伴工室) is a rule-driven companion webpage for DeepSeek Harness Desktop: it appears while the agent works and steps aside when the conversation needs you.",
+  "icon": "icon.png",
+  "author": "zeemood",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zeemood/dsh-coffice.git"
+  },
+  "homepage": "https://github.com/zeemood/dsh-coffice#readme",
+  "bugs": {
+    "url": "https://github.com/zeemood/dsh-coffice/issues"
+  },
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
   "scripts": {
     "build": "node build.mjs",
-    "check": "node build.mjs && node --check lib/client.js && node --check lib/index.js && node --check lib/host-i18n.js",
-    "test": "node build.mjs && node test/i18n.test.mjs && node test/logic.test.mjs && node test/host.test.mjs"
+    "check": "node build.mjs && node --check lib/client.js && node --check lib/index.js && node --check lib/host-i18n.js"
   },
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
-    "./icon": "./icon.svg",
+    "./icon": "./icon.png",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
@@ -22,7 +32,10 @@
     "seed",
     "native",
     "examples",
-    "icon.svg",
+    "docs",
+    "locale/*.json",
+    "icon.png",
+    "logo.png",
     "cordis.patch.yml",
     "README.md",
     "README.en.md"
